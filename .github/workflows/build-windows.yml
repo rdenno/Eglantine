@@ -164,6 +164,16 @@ jobs:
           # CMake is driven from bash/msys2 below, so hand it a forward-slash path.
           "RENHDRUM_DLL=$(($dll -replace '\\', '/'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
+      # Visual Studio's own clang-cl: its STL rejects older clang versions (VS 18 / STL 14.52 needs
+      # Clang 22+), and the runner's standalone LLVM in C:\Program Files\LLVM comes first on PATH.
+      - name: Select clang-cl
+        shell: pwsh
+        run: |
+          $clang = Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { throw "$clang not found (Visual Studio LLVM component missing)" }
+          & $clang --version
+          "CLANG_CL=$(($clang -replace '\\', '/'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
       # The branch name is only ever read from the environment, never pasted into the script.
       - name: Configure
         shell: bash
@@ -187,8 +197,8 @@ jobs:
           -DUSE_DISCORD_PRESENCE=ON
           -DNIGHTLY_BUILD=${{ inputs.nightly && 'ON' || 'OFF' }}
           -DRENHDRUM_DLL="$RENHDRUM_DLL"
-          -DCMAKE_C_COMPILER=clang-cl
-          -DCMAKE_CXX_COMPILER=clang-cl
+          "-DCMAKE_C_COMPILER=$CLANG_CL"
+          "-DCMAKE_CXX_COMPILER=$CLANG_CL"
           -DCMAKE_C_COMPILER_LAUNCHER=sccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
