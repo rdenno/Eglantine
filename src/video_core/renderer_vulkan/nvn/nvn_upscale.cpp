@@ -568,8 +568,8 @@ bool DrawContext::UpscaleDecodeSrgb(const UpscaleJob& job, VkImageView source_vi
     if (!render_pass) {
         return false;
     }
-    const VkPipeline pipeline = resources.upscale_decode.Get(impl.device, render_pass);
-    if (!pipeline) {
+    const VkPipeline decode_pipeline = resources.upscale_decode.Get(impl.device, render_pass);
+    if (!decode_pipeline) {
         return false;
     }
     const VkPipelineLayout layout = *resources.upscale_decode.layout;
@@ -650,7 +650,7 @@ bool DrawContext::UpscaleDecodeSrgb(const UpscaleJob& job, VkImageView source_vi
     host->HostBarrierBeforePass();
     vk::CommandBuffer cmd = host->HostCmd();
     cmd.BeginRenderPass(begin, VK_SUBPASS_CONTENTS_INLINE);
-    cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, decode_pipeline);
     const VkDescriptorSet descriptor_set = descriptors->sets[0];
     cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, descriptor_set, {});
     const VkViewport viewport{
