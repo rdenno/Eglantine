@@ -158,6 +158,18 @@ else()
             $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>
             # Disable RTTI (C++ only)
             $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+    else()
+        # clang-cl: the same definitions and code generation as the cl.exe build above, plus the
+        # signed-overflow semantics every other clang build gets from -fwrapv.
+        add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _SCL_SECURE_NO_WARNINGS
+                                WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+        add_compile_options(
+            $<$<COMPILE_LANGUAGE:C,CXX>:/clang:-fwrapv>
+            $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+            $<$<COMPILE_LANGUAGE:C,CXX>:/Gy>
+            $<$<COMPILE_LANGUAGE:CXX>:/GR->
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:/GS->)
+        set(CMAKE_EXE_LINKER_FLAGS_RELEASE "/DEBUG /MANIFEST:NO /INCREMENTAL:NO /OPT:REF,ICF" CACHE STRING "" FORCE)
     endif()
 
     if(ENABLE_WERROR)
@@ -183,7 +195,8 @@ else()
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
 
-    if(ENABLE_WERROR AND (NOT MSVC))
+    # clang-cl too, so it matches the Linux and MinGW clang builds.
+    if(ENABLE_WERROR)
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-error=unused>
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-error=unused-function>

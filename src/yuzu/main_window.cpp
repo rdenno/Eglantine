@@ -54,11 +54,11 @@
 #include "yuzu/music_extract_dialog.h"
 #include "yuzu/nup_dialogs.h"
 #include "yuzu/shader_warm_dialog.h"
+#include <QScopedValueRollback>
+#include <QStyleHints>
 #ifdef YUZU_ENABLE_MCP
 #include <atomic>
 #include <thread>
-#include <QScopedValueRollback>
-#include <QStyleHints>
 #ifdef Q_OS_LINUX
 #include <QDBusReply>
 #include <QDBusVariant>

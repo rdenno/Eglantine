@@ -36,6 +36,12 @@ namespace {
 /// Address in constant buffers to the storage buffer descriptor
 struct StorageBufferAddr {
     auto operator<=>(const StorageBufferAddr&) const noexcept = default;
+    // Written out on purpose: with clang-cl, a defaulted == makes MSVC's STL (14.51) send this
+    // 12-byte type down the vectorized std::ranges::find path, which only handles 1/2/4/8-byte
+    // elements and fails a static_assert ("unexpected size").
+    bool operator==(const StorageBufferAddr& other) const noexcept {
+        return index == other.index && offset == other.offset && indirect == other.indirect;
+    }
 
     u32 index;
     u32 offset;
