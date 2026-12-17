@@ -209,6 +209,10 @@ public:
         std::vector<SaveSlot> slots;
     };
     [[nodiscard]] SaveStateView CaptureSaveState();
+    [[nodiscard]] size_t OpenWrappedCalls() {
+        std::scoped_lock lock{frame_mutex};
+        return shadow_frames.size();
+    }
 
 private:
     struct Slot {
