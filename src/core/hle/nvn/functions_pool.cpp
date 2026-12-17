@@ -118,6 +118,17 @@ void ClearPoolTable() {
     Table().Clear();
 }
 
+std::vector<PoolTableEntry> SnapshotPoolTable() {
+    std::vector<PoolTableEntry> out;
+    Table().ForEach([&out](u64 serial, const PoolEntry& entry) {
+        out.push_back({serial, entry.va, entry.address, entry.size, entry.flags, 0});
+        return false;
+    });
+    std::sort(out.begin(), out.end(),
+              [](const PoolTableEntry& a, const PoolTableEntry& b) { return a.serial < b.serial; });
+    return out;
+}
+
 namespace {
 
 constexpr u64 PbDevice = 0x00;

@@ -275,6 +275,12 @@ public:
         return {};
     }
 
+    virtual bool WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason) {
+        static_cast<void>(timeout);
+        static_cast<void>(reason);
+        return true;
+    }
+
     [[nodiscard]] virtual std::string DescribeState() const {
         return {};
     }
