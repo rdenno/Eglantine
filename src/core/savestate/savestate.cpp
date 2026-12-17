@@ -34,7 +34,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"
-#include "core/hle/nvn/bridge.h"
+#include "core/hle/nvn/hle_running.h"
 #include "core/savestate/core_timing_state.h"
 #include "core/savestate/cpu_state.h"
 #include "core/savestate/driver_globals.h"
@@ -103,8 +103,7 @@ Result CheckReady(Core::System& system, bool require_paused) {
     if (system.ApplicationProcess() == nullptr) {
         return Result::NoApplication;
     }
-    const auto& bridge = Core::NvnHle::Bridge::Instance();
-    if (bridge.IsActive() && bridge.IsHleActive()) {
+    if (Core::NvnHle::HleRunning()) {
         LOG_ERROR(Core, "Save state: not supported with the VTX-HLE (NVN) graphics path yet; "
                         "switch the graphics path to Emulated GPU");
         return Result::Unsupported;
