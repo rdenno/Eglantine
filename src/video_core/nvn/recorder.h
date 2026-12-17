@@ -206,7 +206,31 @@ struct RecorderSaveState {
         std::vector<Action> actions;
     };
 
+    struct Sampler {
+        SamplerDesc desc;
+        u32 anonymous;
+        u32 pad;
+    };
+    struct Buffer {
+        u64 serial;
+        u64 pool_serial;
+        u64 gpu_begin;
+        u64 gpu_end;
+    };
+    struct Program {
+        u64 serial;
+        u64 control_address[PROGRAM_STAGES];
+        u64 code_address[PROGRAM_STAGES];
+        u32 code_size[PROGRAM_STAGES];
+        u32 stage_mask;
+        u32 created;
+    };
+
     std::vector<Object> objects;
+    std::vector<TextureDesc> textures;
+    std::vector<Sampler> samplers;
+    std::vector<Buffer> buffers;
+    std::vector<Program> programs;
     std::vector<Pool> memory_pools;
     std::vector<DescriptorPool> texture_pools;
     std::vector<DescriptorPool> sampler_pools;
