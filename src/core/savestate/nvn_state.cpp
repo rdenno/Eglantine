@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <span>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -11,12 +12,14 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "common/zstd_compression.h"
 #include "core/core.h"
 #include "core/hle/nvn/bridge.h"
 #include "core/hle/nvn/hle_runtime.h"
 #include "core/hle/nvn/hle_running.h"
 #include "core/savestate/nvn_state.h"
 #include "video_core/nvn/recorder.h"
+#include "video_core/renderer_base.h"
 
 namespace Core::SaveState::NvnState {
 
@@ -80,7 +83,17 @@ struct Snapshot {
     std::vector<Core::NvnHle::Hle::TextureBindingEntry> texture_bindings;
     std::vector<Core::NvnHle::Hle::EventStorageEntry> event_storage;
     RecorderSaveState recorder;
+    u32 dlss_next_network_handle{};
+    u32 pad{};
+    struct ListChunk {
+        u64 raw_size;
+        std::span<const u8> compressed;
+    };
+    std::vector<ListChunk> list_chunks;
 };
+
+constexpr u64 ListChunkBytes = u64{64} << 20;
+constexpr s32 ListCompressionLevel = 1;
 
 bool DoCount(Archive& ar, u64& count, size_t size, u64 min_bytes) {
     count = size;
@@ -135,6 +148,15 @@ void DoRecorder(Archive& ar, RecorderSaveState& r, u32 version) {
         ar.Do(r.buffers);
         ar.Do(r.programs);
     }
+    if (version >= 3) {
+        ar.Do(r.descriptor_pool_memory);
+        ar.Do(r.window_textures);
+        ar.Do(r.program_controls);
+        ar.Do(r.program_control_bytes);
+        ar.Do(r.slab_generations);
+        ar.Do(r.lru_clock);
+        ar.Do(r.presents_stat);
+    }
     ar.Do(r.memory_pools);
     ar.Do(r.texture_pools);
     ar.Do(r.sampler_pools);
@@ -178,6 +200,71 @@ void Serialize(Archive& ar, Snapshot& s, u32 version) {
     ar.Do(s.texture_bindings);
     ar.Do(s.event_storage);
     DoRecorder(ar, s.recorder, version);
+    if (version >= 3) {
+        ar.Do(s.dlss_next_network_handle);
+        ar.Do(s.pad);
+    }
+}
+
+Result WriteLists(Archive& ar, VideoCommon::Nvn::Recorder& recorder) {
+    const auto start = std::chrono::steady_clock::now();
+    u64 compressed_bytes = 0;
+    const VideoCommon::Nvn::RecorderListStats stats = recorder.CaptureListsForSaveState(
+        ListChunkBytes, [&](std::span<const u8> raw) {
+            const std::vector<u8> compressed = Common::Compression::CompressDataZSTD(
+                raw.data(), raw.size(), ListCompressionLevel);
+            if (compressed.empty()) {
+                return false;
+            }
+            u8 marker = 1;
+            u64 raw_size = raw.size();
+            u64 size = compressed.size();
+            ar.Do(marker);
+            ar.Do(raw_size);
+            ar.Do(size);
+            ar.WriteSpan(compressed);
+            compressed_bytes += size;
+            return ar.Ok();
+        });
+    u8 end = 0;
+    ar.Do(end);
+    if (stats.chunks == ~u64{0}) {
+        LOG_ERROR(Core, "Save state: NVNH could not compress the recorded command lists");
+        return Result::Corrupt;
+    }
+    LOG_INFO(Core,
+             "Save state: NVNH {} recorded command lists ({} synthetic, {} MiB of records, {} "
+             "refs): {} MiB raw in {} chunks, {} MiB compressed, {} ms",
+             stats.lists, stats.synthetic, (stats.words * sizeof(u64)) >> 20, stats.refs,
+             stats.raw_bytes >> 20, stats.chunks, compressed_bytes >> 20,
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - start)
+                 .count());
+    return ar.Ok() ? Result::Success : Result::Corrupt;
+}
+
+void ReadLists(Archive& ar, Snapshot& s) {
+    for (;;) {
+        u8 marker = 0;
+        ar.Do(marker);
+        if (!ar.Ok() || marker == 0) {
+            return;
+        }
+        if (marker != 1) {
+            ar.Fail("NVNH: bad recorded-list chunk marker");
+            return;
+        }
+        u64 raw_size = 0;
+        u64 size = 0;
+        ar.Do(raw_size);
+        ar.Do(size);
+        if (!ar.Ok() || size > ar.Remaining() || raw_size > (u64{1} << 36)) {
+            ar.Fail("NVNH: recorded-list chunk exceeds the remaining data");
+            return;
+        }
+        const std::span<const u8> compressed = ar.ReadSpan(static_cast<size_t>(size));
+        s.list_chunks.push_back({raw_size, compressed});
+    }
 }
 
 void CaptureHost(Snapshot& s) {
@@ -290,6 +377,163 @@ VideoCommon::Nvn::Recorder* LiveRecorder() {
     return Runtime::Instance().GetRecorder();
 }
 
+void ApplyRuntime(Runtime& runtime, VideoCommon::Nvn::Recorder& recorder, const Snapshot& s) {
+    const Header& h = s.header;
+    runtime.device.window_origin_mode.store(h.window_origin_mode);
+    runtime.device.depth_mode.store(h.depth_mode);
+    runtime.device.flags.store(h.device_flags);
+    recorder.SetDeviceModes(static_cast<u32>(h.window_origin_mode),
+                            static_cast<u32>(h.depth_mode));
+    runtime.next_debug_domain_id.store(h.next_debug_domain_id);
+    runtime.nv_initialized.store(h.nv_initialized != 0);
+    runtime.nv_pool_size.store(h.nv_pool_size);
+    runtime.presents.store(h.presents);
+    {
+        std::scoped_lock lock{runtime.window_mutex};
+        runtime.guest_request_producer = h.guest_request_producer;
+        runtime.windows.clear();
+        for (const SavedWindow& saved : s.windows) {
+            Runtime::WindowState& w = runtime.windows[saved.va];
+            w.acquired_mask = saved.acquired_mask;
+            w.count = saved.count;
+            w.active_count = saved.active_count;
+            w.color_space = saved.color_space;
+            w.presents = saved.presents;
+            w.native_window = saved.native_window;
+            w.present_interval = saved.present_interval;
+            std::copy(std::begin(saved.crop), std::end(saved.crop), std::begin(w.crop));
+            w.first_width = saved.first_width;
+            w.first_height = saved.first_height;
+            w.displayed_slot = -1;
+        }
+    }
+}
+
+Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const LoadContext& ctx) {
+    Bridge& bridge = Bridge::Instance();
+    Runtime& runtime = Runtime::Instance();
+    if (ctx.phase == LoadPhase::Validate) {
+        if (version < 3) {
+            LOG_ERROR(Core,
+                      "Save state: NVNH v{} states can't be loaded into a fresh boot (written "
+                      "before NVNH v3, without the recorded command lists and creation records it "
+                      "needs; state at seq {}, {} objects, {} recorded lists); load it into the "
+                      "running game it was saved from, or save again with this build",
+                      version, s.recorder.next_seq, s.recorder.objects.size(), s.recorder.lists);
+            return Result::Unsupported;
+        }
+        if (!HleRunning()) {
+            LOG_ERROR(Core, "Save state: NVNH the state was saved with the VTX-HLE graphics path, "
+                            "which this boot does not use");
+            return Result::Unsupported;
+        }
+        if (system.Renderer().NvnSink() == nullptr) {
+            LOG_ERROR(Core, "Save state: NVNH the renderer has no NVN replay (not Vulkan, or its "
+                            "NVN context was not created)");
+            return Result::Unsupported;
+        }
+        if (LiveRecorder() != nullptr || runtime.IsStopped()) {
+            LOG_ERROR(Core, "Save state: NVNH the NVN HLE of this boot already started or stopped; "
+                            "a fresh-boot load must run before the game's first NVN call");
+            return Result::Unsupported;
+        }
+        const Bridge::SaveStateView now = bridge.CaptureSaveState();
+        if (now.title_id != s.header.title_id || now.region_base != s.header.region_base ||
+            now.build_id != s.build_id) {
+            LOG_ERROR(Core,
+                      "Save state: NVNH the NVN SDK differs: title {:016x} vs {:016x}, thunk "
+                      "region {:#x} vs {:#x}, build {} vs {}",
+                      s.header.title_id, now.title_id, s.header.region_base, now.region_base,
+                      s.build_id, now.build_id);
+            return Result::LayoutMismatch;
+        }
+        if (s.header.hle_state != 1 || s.header.open_wrapped_calls != 0) {
+            LOG_ERROR(Core, "Save state: NVNH the saved HLE was not active (state {}) or had {} "
+                            "wrapped calls open",
+                      s.header.hle_state, s.header.open_wrapped_calls);
+            return Result::Unsupported;
+        }
+        if (const std::string slots = bridge.CheckFreshSaveState(
+                s.header.next_slot, s.slots, s.header.binding_queues != 0);
+            !slots.empty()) {
+            LOG_ERROR(Core, "Save state: NVNH thunk slots: {}", slots);
+            return Result::LayoutMismatch;
+        }
+        if (const std::string refused = VideoCommon::Nvn::CheckFreshRecorderSaveState(s.recorder);
+            !refused.empty()) {
+            LOG_ERROR(Core,
+                      "Save state: NVNH this state can't be loaded into a fresh boot yet: {} (a "
+                      "same-boot load of it still works)",
+                      refused);
+            return Result::Unsupported;
+        }
+        u64 raw = 0;
+        u64 compressed = 0;
+        for (const Snapshot::ListChunk& chunk : s.list_chunks) {
+            raw += chunk.raw_size;
+            compressed += chunk.compressed.size();
+        }
+        LOG_INFO(Core,
+                 "Save state: NVNH fresh-boot load: {} thunk slots, {} recorder objects, {} "
+                 "recorded lists in {} chunks ({} MiB, {} MiB compressed) to rebuild",
+                 s.slots.size(), s.recorder.objects.size(), s.recorder.lists,
+                 s.list_chunks.size(), raw >> 20, compressed >> 20);
+        return Result::Success;
+    }
+
+    if (!bridge.RestoreSaveState(&system, s.header.next_slot, s.slots)) {
+        LOG_ERROR(Core, "Save state: NVNH the renderer can't host the NVN HLE");
+        return Result::Unsupported;
+    }
+    if (!runtime.EnsureRecorderForSaveState(system) || LiveRecorder() == nullptr) {
+        LOG_ERROR(Core, "Save state: NVNH the NVN recorder could not be created");
+        return Result::Unsupported;
+    }
+    VideoCommon::Nvn::Recorder& recorder = *LiveRecorder();
+    ApplyRuntime(runtime, recorder, s);
+    std::string error;
+    const std::string summary = recorder.ApplyFreshSaveState(
+        s.recorder, s.list_chunks.size(),
+        [&s](size_t index, std::vector<u8>& out) {
+            const Snapshot::ListChunk& chunk = s.list_chunks[index];
+            out.resize(static_cast<size_t>(chunk.raw_size));
+            return Common::Compression::DecompressDataZSTD(chunk.compressed, out) ==
+                   chunk.raw_size;
+        },
+        error);
+    Core::NvnHle::Hle::RestorePoolTable(s.pool_table);
+    Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
+    Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
+    Core::NvnHle::Hle::RaiseNextDlssNetworkHandle(s.dlss_next_network_handle);
+    if (const u64 producer = s.header.guest_request_producer; producer != 0) {
+        u32 color_space = 0;
+        for (const SavedWindow& window : s.windows) {
+            if (window.va == producer) {
+                color_space = window.color_space;
+            }
+        }
+        runtime.RunWithCallForSaveState(system, [producer, color_space](auto& c) {
+            Core::NvnHle::Hle::RestoreWindowHdrRequest(c, producer, color_space);
+        });
+    }
+    LOG_INFO(Core, "Save state: NVNH fresh-boot load: {} thunk slots, {} windows; recorder: {}",
+             s.slots.size(), s.windows.size(), summary);
+    LOG_WARNING(Core,
+                "Save state: NVNH fresh-boot load: Vulkan images are not saved, so textures the "
+                "GPU wrote (render targets, depth buffers, compute outputs) start from the bytes "
+                "guest memory holds; what the game redraws every frame is right after a frame or "
+                "two, a texture it rendered once and only samples since stays wrong");
+    if (s.dlss_next_network_handle > 1) {
+        LOG_INFO(Core, "Save state: NVNH DLSS networks restart their history (next handle {})",
+                 s.dlss_next_network_handle);
+    }
+    if (!error.empty()) {
+        LOG_ERROR(Core, "Save state: NVNH recorded command lists: {}", error);
+        return Result::Corrupt;
+    }
+    return Result::Success;
+}
+
 }
 
 bool HleRunning() {
@@ -378,13 +622,17 @@ Result Save(Core::System& system, Archive& ar) {
                   s.recorder.next_seq, s.recorder.completed_seq);
         return Result::Unsupported;
     }
+    s.dlss_next_network_handle = Core::NvnHle::Hle::NextDlssNetworkHandle();
     Serialize(ar, s, Version);
+    if (const Result lists = WriteLists(ar, *recorder); lists != Result::Success) {
+        return lists;
+    }
     u64 words = 0;
     const u64 recording = CountRecording(s.recorder, words);
     LOG_INFO(Core,
              "Save state: NVNH {} thunk slots, {} windows, {} recorder objects ({} pools, {} "
              "textures/samplers in the tables), {} command buffers ({} recording, {} words), "
-             "seq {}, {} recorded lists ({} synthetic) not saved",
+             "seq {}, {} recorded lists ({} synthetic)",
              s.slots.size(), s.windows.size(), s.recorder.objects.size(),
              s.recorder.memory_pools.size(),
              std::ranges::count_if(s.recorder.texture_table, [](u64 v) { return v != 0; }) +
@@ -395,7 +643,7 @@ Result Save(Core::System& system, Archive& ar) {
         LOG_WARNING(Core,
                     "Save state: NVNH {} CPU-no-access pools and the GPU-written images hold data "
                     "only the GPU has; it is not saved (a same-boot load keeps the GPU's current "
-                    "contents, a fresh-boot load is refused)",
+                    "contents, a fresh-boot load of this state is refused)",
                     gpu_only);
     }
     return ar.Ok() ? Result::Success : Result::Corrupt;
@@ -405,19 +653,14 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
     static_cast<void>(system);
     Snapshot s;
     Serialize(ar, s, version);
+    if (version >= 3) {
+        ReadLists(ar, s);
+    }
     if (!ar.Ok()) {
         return Result::Corrupt;
     }
     if (ctx.fresh_boot) {
-        LOG_ERROR(Core,
-                  "Save state: NVNH fresh-boot loads with the VTX-HLE (NVN) graphics path are not "
-                  "supported yet: the recorder's objects, recorded command lists, Vulkan objects "
-                  "and GPU-only memory contents would have to be rebuilt (state written at seq {}, "
-                  "{} objects, {} recorded lists, {} CPU-no-access pools); load it into the "
-                  "running game it was saved from",
-                  s.recorder.next_seq, s.recorder.objects.size(), s.recorder.lists,
-                  CountCpuNoAccessPools(s.recorder));
-        return Result::Unsupported;
+        return LoadFresh(system, s, version, ctx);
     }
     if (!HleRunning()) {
         LOG_ERROR(Core, "Save state: NVNH the state was saved with the VTX-HLE graphics path, "
@@ -482,35 +725,7 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
         return Result::Success;
     }
 
-    const Header& h = s.header;
-    runtime.device.window_origin_mode.store(h.window_origin_mode);
-    runtime.device.depth_mode.store(h.depth_mode);
-    runtime.device.flags.store(h.device_flags);
-    recorder->SetDeviceModes(static_cast<u32>(h.window_origin_mode),
-                             static_cast<u32>(h.depth_mode));
-    runtime.next_debug_domain_id.store(h.next_debug_domain_id);
-    runtime.nv_initialized.store(h.nv_initialized != 0);
-    runtime.nv_pool_size.store(h.nv_pool_size);
-    runtime.presents.store(h.presents);
-    {
-        std::scoped_lock lock{runtime.window_mutex};
-        runtime.guest_request_producer = h.guest_request_producer;
-        runtime.windows.clear();
-        for (const SavedWindow& saved : s.windows) {
-            Runtime::WindowState& w = runtime.windows[saved.va];
-            w.acquired_mask = saved.acquired_mask;
-            w.count = saved.count;
-            w.active_count = saved.active_count;
-            w.color_space = saved.color_space;
-            w.presents = saved.presents;
-            w.native_window = saved.native_window;
-            w.present_interval = saved.present_interval;
-            std::copy(std::begin(saved.crop), std::end(saved.crop), std::begin(w.crop));
-            w.first_width = saved.first_width;
-            w.first_height = saved.first_height;
-            w.displayed_slot = -1;
-        }
-    }
+    ApplyRuntime(runtime, *recorder, s);
     const RecorderSaveState now = recorder->CaptureSaveState();
     const std::string summary = recorder->ApplySaveState(s.recorder);
     Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
