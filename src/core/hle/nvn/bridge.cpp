@@ -848,6 +848,93 @@ Bridge::SaveStateView Bridge::CaptureSaveState() {
     return view;
 }
 
+std::string Bridge::CheckFreshSaveState(u32 saved_next_slot, std::span<const SaveSlot> saved,
+                                        bool saved_binding_queues) {
+    const SaveStateView now = CaptureSaveState();
+    if (now.hle_state != 0) {
+        return fmt::format("the HLE of this boot already ran (state {})", now.hle_state);
+    }
+    if (now.next_slot > saved_next_slot) {
+        return fmt::format("this boot's sdk took {} thunk slots at load, the saved boot {} in all",
+                           now.next_slot, saved_next_slot);
+    }
+    if (now.binding_queues != saved_binding_queues) {
+        return fmt::format("binding queues are {} now and were {} in the saved boot",
+                           now.binding_queues ? "on" : "off", saved_binding_queues ? "on" : "off");
+    }
+    size_t i = 0;
+    for (const SaveSlot& live : now.slots) {
+        if (i < saved.size() && saved[i].index < live.index) {
+            return fmt::format("thunk slot {} ({}) of the save is not handed out at load now",
+                               saved[i].index, saved[i].name);
+        }
+        if (i == saved.size() || saved[i].index != live.index || saved[i].kind != live.kind ||
+            saved[i].function_id != live.function_id || saved[i].name != live.name ||
+            saved[i].span != live.span) {
+            return fmt::format("thunk slot {} is {} (kind {}) at load now, {} in the save",
+                               live.index, live.name, live.kind,
+                               i < saved.size() ? saved[i].name : std::string{"free"});
+        }
+        ++i;
+    }
+    for (; i < saved.size(); ++i) {
+        const SaveSlot& slot = saved[i];
+        const auto kind = static_cast<SlotKind>(slot.kind);
+        if (slot.index < now.next_slot) {
+            return fmt::format("thunk slot {} ({}) of the save is free at load now", slot.index,
+                               slot.name);
+        }
+        if (slot.index >= saved_next_slot || slot.index >= Thunk::ReturnSlot) {
+            return fmt::format("thunk slot {} lies past the saved slots", slot.index);
+        }
+        if (kind != SlotKind::Hle && kind != SlotKind::HleProcAddress &&
+            kind != SlotKind::HleBootstrap) {
+            return fmt::format("thunk slot {} ({}) is of kind {}, which a load can't hand out "
+                               "again",
+                               slot.index, slot.name, slot.kind);
+        }
+        if (slot.function_id >= hle_slots.size() || FunctionName(slot.function_id) != slot.name) {
+            return fmt::format("thunk slot {} names function {} ({}), which this build does not "
+                               "know by that id",
+                               slot.index, slot.function_id, slot.name);
+        }
+        if (hle_slots[slot.function_id] >= 0) {
+            return fmt::format("function {} has slot {} at load now, slot {} in the save",
+                               slot.name, hle_slots[slot.function_id], slot.index);
+        }
+    }
+    return {};
+}
+
+bool Bridge::RestoreSaveState(Core::System* system, u32 saved_next_slot,
+                              std::span<const SaveSlot> saved) {
+    if (!ResolveHle(system)) {
+        return false;
+    }
+    std::scoped_lock lock{thunk_mutex};
+    const u32 prepared = next_slot.load(std::memory_order_acquire);
+    for (const SaveSlot& slot : saved) {
+        if (slot.index < prepared) {
+            continue;
+        }
+        const auto kind = static_cast<SlotKind>(slot.kind);
+        Publish(slot.index, kind, slot.name, slot.function_id,
+                kind == SlotKind::HleProcAddress ? u8{1} : u8{0}, nullptr);
+        if (kind == SlotKind::Hle && slot.function_id < MaxFunctions) {
+            const std::shared_lock scalar_lock{scalar_cores.front().mutex};
+            if (scalar_bodies[slot.function_id] != nullptr) {
+                slots[slot.index].scalar_candidate.store(true, std::memory_order_release);
+            }
+        }
+        hle_slots[slot.function_id] = static_cast<s32>(slot.index);
+    }
+    {
+        std::scoped_lock alloc{alloc_mutex};
+        next_slot.store(saved_next_slot, std::memory_order_release);
+    }
+    return true;
+}
+
 bool Bridge::Handle(Core::System& system, Kernel::KThread* thread, Core::ArmInterface& cpu,
                     u32 svc) {
     if (svc < Thunk::SvcBase || svc >= Thunk::SvcBase + Thunk::SlotCount) {

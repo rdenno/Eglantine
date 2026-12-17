@@ -129,6 +129,13 @@ std::vector<PoolTableEntry> SnapshotPoolTable() {
     return out;
 }
 
+void RestorePoolTable(const std::vector<PoolTableEntry>& entries) {
+    Table().Clear();
+    for (const PoolTableEntry& entry : entries) {
+        Table().Insert(entry.serial, PoolEntry{entry.va, entry.address, entry.size, entry.flags});
+    }
+}
+
 namespace {
 
 constexpr u64 PbDevice = 0x00;

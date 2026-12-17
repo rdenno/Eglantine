@@ -133,6 +133,10 @@ public:
     [[nodiscard]] VideoCommon::Nvn::Recorder* GetRecorder() {
         return recorder.get();
     }
+    bool EnsureRecorderForSaveState(Core::System& system) {
+        return EnsureRecorder(system);
+    }
+    void RunWithCallForSaveState(Core::System& system, const std::function<void(Call&)>& fn);
 
     void NotifyHostWrite(u64 address, u64 size) {
         if (!created.load(std::memory_order_acquire) || stopped.load(std::memory_order_acquire)) {
@@ -196,5 +200,9 @@ struct EventStorageEntry {
 [[nodiscard]] std::vector<EventStorageEntry> SnapshotEventStorage();
 void RestoreTextureBindings(const std::vector<TextureBindingEntry>& entries);
 void RestoreEventStorage(const std::vector<EventStorageEntry>& entries);
+void RestorePoolTable(const std::vector<PoolTableEntry>& entries);
+void RestoreWindowHdrRequest(Call& c, u64 window, u32 color_space);
+[[nodiscard]] u32 NextDlssNetworkHandle();
+void RaiseNextDlssNetworkHandle(u32 at_least);
 
 }
