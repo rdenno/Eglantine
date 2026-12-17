@@ -45,6 +45,13 @@ public:
         out = it->second;
         return true;
     }
+    void Replace(const std::vector<EventStorageEntry>& saved) {
+        std::lock_guard lock{mutex};
+        entries.clear();
+        for (const EventStorageEntry& entry : saved) {
+            entries[entry.serial] = EventStorage{entry.pool, entry.offset};
+        }
+    }
     std::vector<EventStorageEntry> Entries() {
         std::lock_guard lock{mutex};
         std::vector<EventStorageEntry> out;
@@ -169,6 +176,10 @@ std::vector<EventStorageEntry> SnapshotEventStorage() {
         return a.serial < b.serial;
     });
     return out;
+}
+
+void RestoreEventStorage(const std::vector<EventStorageEntry>& entries) {
+    Storage().Replace(entries);
 }
 
 void RegisterEventFunctions(Registry& registry) {

@@ -119,7 +119,7 @@ void DoCommandBuffer(Archive& ar, RecorderSaveState::CommandBuffer& cb) {
     ar.Do(cb.actions);
 }
 
-void DoRecorder(Archive& ar, RecorderSaveState& r) {
+void DoRecorder(Archive& ar, RecorderSaveState& r, u32 version) {
     ar.Do(r.next_seq);
     ar.Do(r.completed_seq);
     ar.Do(r.synthetic_cursor);
@@ -129,6 +129,12 @@ void DoRecorder(Archive& ar, RecorderSaveState& r) {
     ar.Do(r.synthetic_lists);
     ar.Do(r.list_fingerprint);
     ar.Do(r.objects);
+    if (version >= 2) {
+        ar.Do(r.textures);
+        ar.Do(r.samplers);
+        ar.Do(r.buffers);
+        ar.Do(r.programs);
+    }
     ar.Do(r.memory_pools);
     ar.Do(r.texture_pools);
     ar.Do(r.sampler_pools);
@@ -150,7 +156,7 @@ void DoRecorder(Archive& ar, RecorderSaveState& r) {
     }
 }
 
-void Serialize(Archive& ar, Snapshot& s) {
+void Serialize(Archive& ar, Snapshot& s, u32 version) {
     ar.Do(s.header);
     ar.Do(s.build_id);
     u64 count = 0;
@@ -171,7 +177,7 @@ void Serialize(Archive& ar, Snapshot& s) {
     ar.Do(s.pool_table);
     ar.Do(s.texture_bindings);
     ar.Do(s.event_storage);
-    DoRecorder(ar, s.recorder);
+    DoRecorder(ar, s.recorder, version);
 }
 
 void CaptureHost(Snapshot& s) {
@@ -372,7 +378,7 @@ Result Save(Core::System& system, Archive& ar) {
                   s.recorder.next_seq, s.recorder.completed_seq);
         return Result::Unsupported;
     }
-    Serialize(ar, s);
+    Serialize(ar, s, Version);
     u64 words = 0;
     const u64 recording = CountRecording(s.recorder, words);
     LOG_INFO(Core,
@@ -397,9 +403,8 @@ Result Save(Core::System& system, Archive& ar) {
 
 Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& ctx) {
     static_cast<void>(system);
-    static_cast<void>(version);
     Snapshot s;
-    Serialize(ar, s);
+    Serialize(ar, s, version);
     if (!ar.Ok()) {
         return Result::Corrupt;
     }
@@ -464,26 +469,12 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
             LOG_ERROR(Core, "Save state: NVNH {}", objects);
             return Result::Unsupported;
         }
-        std::string table = CheckTable(
+        const std::string table = CheckTable(
             "the memory pool table", s.pool_table, Core::NvnHle::Hle::SnapshotPoolTable(),
             [](const auto& a, const auto& b) {
                 return a.va == b.va && a.address == b.address && a.size == b.size &&
                        a.flags == b.flags;
             });
-        if (table.empty()) {
-            table = CheckTable("the texture storage table", s.texture_bindings,
-                               Core::NvnHle::Hle::SnapshotTextureBindings(),
-                               [](const auto& a, const auto& b) {
-                                   return a.pool_va == b.pool_va && a.address == b.address;
-                               });
-        }
-        if (table.empty()) {
-            table = CheckTable("the event storage table", s.event_storage,
-                               Core::NvnHle::Hle::SnapshotEventStorage(),
-                               [](const auto& a, const auto& b) {
-                                   return a.pool == b.pool && a.offset == b.offset;
-                               });
-        }
         if (!table.empty()) {
             LOG_ERROR(Core, "Save state: NVNH {}", table);
             return Result::Unsupported;
@@ -522,6 +513,8 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
     }
     const RecorderSaveState now = recorder->CaptureSaveState();
     const std::string summary = recorder->ApplySaveState(s.recorder);
+    Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
+    Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
     LOG_INFO(Core, "Save state: NVNH restored {} windows; recorder: {}", s.windows.size(),
              summary);
     if (now.list_fingerprint != s.recorder.list_fingerprint) {

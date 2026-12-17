@@ -10,7 +10,7 @@
 namespace Core::SaveState::NvnState {
 
 inline constexpr u32 Tag = Common::SaveState::MakeTag("NVNH");
-inline constexpr u32 Version = 1;
+inline constexpr u32 Version = 2;
 
 
 [[nodiscard]] bool HleRunning();
