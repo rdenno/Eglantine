@@ -55,6 +55,8 @@ struct Subsystem {
     Result (*load)(Core::System& system, Common::SaveState::Archive& ar, u32 version,
                    const LoadContext& ctx);
     bool optional_on_load = false;
+    bool (*should_save)(Core::System& system) = nullptr;
+    Result (*load_missing)(Core::System& system, const LoadContext& ctx) = nullptr;
 };
 
 [[nodiscard]] std::span<const Subsystem> Subsystems();

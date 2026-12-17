@@ -34,7 +34,6 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"
-#include "core/hle/nvn/hle_running.h"
 #include "core/savestate/core_timing_state.h"
 #include "core/savestate/cpu_state.h"
 #include "core/savestate/driver_globals.h"
@@ -42,6 +41,7 @@
 #include "core/savestate/exception_boundary.h"
 #include "core/savestate/gpu_state.h"
 #include "core/savestate/kernel_state.h"
+#include "core/savestate/nvn_state.h"
 #include "core/savestate/page_table_state.h"
 #include "core/savestate/process_memory.h"
 #include "core/savestate/savestate.h"
@@ -67,6 +67,8 @@ constexpr std::array BuiltinSubsystems{
               &ServiceState::Save, &ServiceState::Load},
     Subsystem{GpuState::Tag, "gpu state", 1, GpuState::Version, &GpuState::Save,
               &GpuState::Load},
+    Subsystem{NvnState::Tag, "nvn hle", 1, NvnState::Version, &NvnState::Save, &NvnState::Load,
+              true, &NvnState::ShouldSave, &NvnState::LoadMissing},
     Subsystem{CoreTimingState::Tag, "core timing", 1, CoreTimingState::Version,
               &CoreTimingState::Save, &CoreTimingState::Load},
     Subsystem{CpuState::Tag, "cpu state", 1, CpuState::Version, &CpuState::Save,
@@ -102,11 +104,6 @@ Result CheckReady(Core::System& system, bool require_paused) {
     }
     if (system.ApplicationProcess() == nullptr) {
         return Result::NoApplication;
-    }
-    if (Core::NvnHle::HleRunning()) {
-        LOG_ERROR(Core, "Save state: not supported with the VTX-HLE (NVN) graphics path yet; "
-                        "switch the graphics path to Emulated GPU");
-        return Result::Unsupported;
     }
     return Result::Success;
 }
@@ -150,9 +147,18 @@ Result RunLoadPass(Core::System& system, std::span<const u8> body, const LoadCon
         return Result::Corrupt;
     }
     for (size_t i = 0; i < seen.size(); ++i) {
-        if (!seen[i] && !BuiltinSubsystems[i].optional_on_load) {
+        if (seen[i]) {
+            continue;
+        }
+        if (!BuiltinSubsystems[i].optional_on_load) {
             LOG_ERROR(Core, "Save state: missing section {}", BuiltinSubsystems[i].name);
             return Result::MissingSection;
+        }
+        if (BuiltinSubsystems[i].load_missing != nullptr) {
+            if (const Result result = BuiltinSubsystems[i].load_missing(system, ctx);
+                result != Result::Success) {
+                return result;
+            }
         }
     }
     return Result::Success;
@@ -184,6 +190,28 @@ Result ValidateHeader(Core::System& system, const Common::SaveState::FileHeader&
 template <typename Fn>
 bool RunPreApply(std::string& error, Fn&& fn) {
     return RunCatchingExceptions([&fn] { fn(); }, error);
+}
+
+Result WaitForNvnCallsToReturn(Core::System& system) {
+    constexpr int MaxTries = 600;
+    std::string busy;
+    for (int attempt = 0; attempt < MaxTries; ++attempt) {
+        busy = NvnState::BusyReason();
+        if (busy.empty()) {
+            if (attempt > 0) {
+                LOG_INFO(Core, "Save state: no NVN call in progress after {} short runs", attempt);
+            }
+            return Result::Success;
+        }
+        if (attempt == 0) {
+            LOG_INFO(Core, "Save state: {}; letting the game run briefly before loading", busy);
+        }
+        void(system.Run());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1 + attempt % 4));
+        void(system.Pause());
+    }
+    LOG_ERROR(Core, "Save state: still after {} tries: {}", MaxTries, busy);
+    return Result::Unsupported;
 }
 
 Result LoadFromBufferImpl(Core::System& system, std::span<const u8> file, bool fresh_boot) {
@@ -222,6 +250,11 @@ Result LoadFromBufferImpl(Core::System& system, std::span<const u8> file, bool f
                   Common::SaveState::ViewString(header.build_revision));
         return check == Common::SaveState::FileCheck::BuildMismatch ? Result::BuildMismatch
                                                                     : Result::BadFile;
+    }
+    if (!fresh_boot && NvnState::HleRunning()) {
+        if (const Result quiet = WaitForNvnCallsToReturn(system); quiet != Result::Success) {
+            return quiet;
+        }
     }
 
     SCOPE_EXIT {
@@ -565,10 +598,13 @@ s64 SaveStartWallTimeNs() {
 }
 
 static Result WaitForSaveableThreads(Core::System& system) {
-    constexpr int MaxTries = 200;
-    for (int attempt = 0; attempt < MaxTries; ++attempt) {
+    const bool nvn = NvnState::HleRunning();
+    const int max_tries = nvn ? 600 : 200;
+    std::string nvn_busy;
+    for (int attempt = 0; attempt < max_tries; ++attempt) {
         const u64 tid = KernelState::FindThreadNotReadyToSave(system);
-        if (tid == 0) {
+        nvn_busy = nvn ? NvnState::BusyReason() : std::string{};
+        if (tid == 0 && nvn_busy.empty()) {
             if (attempt > 0) {
                 LOG_INFO(Core, "Save state: every thread can be saved after {} short runs",
                          attempt);
@@ -576,20 +612,30 @@ static Result WaitForSaveableThreads(Core::System& system) {
             return Result::Success;
         }
         if (attempt == 0) {
-            LOG_INFO(Core,
-                     "Save state: thread {:#x} is in a mutex hand-off or an svc that can't be "
-                     "saved; letting the game run briefly before saving",
-                     tid);
+            if (tid != 0) {
+                LOG_INFO(Core,
+                         "Save state: thread {:#x} is in a mutex hand-off or an svc that can't "
+                         "be saved; letting the game run briefly before saving",
+                         tid);
+            } else {
+                LOG_INFO(Core, "Save state: {}; letting the game run briefly before saving",
+                         nvn_busy);
+            }
         }
         void(system.Run());
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(nvn ? 1 + attempt % 4 : 1));
         void(system.Pause());
     }
-    if (KernelState::FindThreadNotReadyToSave(system) == 0) {
-        LOG_INFO(Core, "Save state: every thread can be saved after {} short runs", MaxTries);
+    nvn_busy = nvn ? NvnState::BusyReason() : std::string{};
+    if (KernelState::FindThreadNotReadyToSave(system) == 0 && nvn_busy.empty()) {
+        LOG_INFO(Core, "Save state: every thread can be saved after {} short runs", max_tries);
         return Result::Success;
     }
-    LOG_ERROR(Core, "Save state: a thread stayed unsaveable for {} tries", MaxTries);
+    if (!nvn_busy.empty()) {
+        LOG_ERROR(Core, "Save state: still after {} tries: {}", max_tries, nvn_busy);
+    } else {
+        LOG_ERROR(Core, "Save state: a thread stayed unsaveable for {} tries", max_tries);
+    }
     return Result::Unsupported;
 }
 
@@ -613,11 +659,17 @@ static Result SaveBody(Core::System& system, Common::SaveState::FileHeader& out_
     if (const Result drained = GpuState::DrainBeforeSave(system); drained != Result::Success) {
         return drained;
     }
+    if (const Result drained = NvnState::DrainBeforeSave(system); drained != Result::Success) {
+        return drained;
+    }
     save_start_wall_ns.store(clock_start.value_or(Common::g_wall_clock.GetTimeNS()).count(),
                              std::memory_order_relaxed);
 
     Archive ar = Archive::ForWrite();
     for (const auto& subsystem : BuiltinSubsystems) {
+        if (subsystem.should_save != nullptr && !subsystem.should_save(system)) {
+            continue;
+        }
         ar.BeginSection(subsystem.tag, subsystem.min_version, subsystem.version);
         const Result result = subsystem.save(system, ar);
         ar.EndSection();
