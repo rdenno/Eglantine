@@ -2042,6 +2042,14 @@ std::vector<TextureBindingEntry> SnapshotTextureBindings() {
     return out;
 }
 
+void RestoreTextureBindings(const std::vector<TextureBindingEntry>& entries) {
+    std::lock_guard lock{bindings_mutex};
+    bindings.clear();
+    for (const TextureBindingEntry& entry : entries) {
+        bindings.insert_or_assign(entry.serial, StorageBinding{entry.pool_va, entry.address});
+    }
+}
+
 void RegisterTextureFunctions(Registry& registry) {
     NVN_HLE(registry, nvnTextureBuilderSetDefaults);
     NVN_HLE(registry, nvnTextureBuilderSetDevice);

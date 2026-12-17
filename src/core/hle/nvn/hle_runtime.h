@@ -194,5 +194,7 @@ struct EventStorageEntry {
 [[nodiscard]] std::vector<PoolTableEntry> SnapshotPoolTable();
 [[nodiscard]] std::vector<TextureBindingEntry> SnapshotTextureBindings();
 [[nodiscard]] std::vector<EventStorageEntry> SnapshotEventStorage();
+void RestoreTextureBindings(const std::vector<TextureBindingEntry>& entries);
+void RestoreEventStorage(const std::vector<EventStorageEntry>& entries);
 
 }
