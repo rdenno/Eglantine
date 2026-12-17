@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -42,6 +44,15 @@ public:
         }
         out = it->second;
         return true;
+    }
+    std::vector<EventStorageEntry> Entries() {
+        std::lock_guard lock{mutex};
+        std::vector<EventStorageEntry> out;
+        out.reserve(entries.size());
+        for (const auto& [serial, storage] : entries) {
+            out.push_back({serial, storage.pool, storage.offset});
+        }
+        return out;
     }
 
 private:
@@ -150,6 +161,14 @@ void nvnEventGetMemoryOffset(Call& c) {
                      : 0);
 }
 
+}
+
+std::vector<EventStorageEntry> SnapshotEventStorage() {
+    std::vector<EventStorageEntry> out = Storage().Entries();
+    std::sort(out.begin(), out.end(), [](const EventStorageEntry& a, const EventStorageEntry& b) {
+        return a.serial < b.serial;
+    });
+    return out;
 }
 
 void RegisterEventFunctions(Registry& registry) {

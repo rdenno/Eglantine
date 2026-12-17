@@ -2381,4 +2381,380 @@ u64 Recorder::WindowSlotSeq(u64 window_va, u32 slot) {
     return window && slot < window->count ? window->slot_seq[slot].load() : 0;
 }
 
+
+namespace {
+
+const Object* FindLiveObject(Recorder::Impl& impl, u64 serial) {
+    switch (SerialKind(serial)) {
+    case ObjectKind::Device:
+        return impl.devices.Get(serial);
+    case ObjectKind::Queue:
+        return impl.queues.Get(serial);
+    case ObjectKind::CommandBuffer:
+        return impl.command_buffers.Get(serial);
+    case ObjectKind::MemoryPool:
+        return impl.memory_pools.Get(serial);
+    case ObjectKind::TexturePool:
+        return impl.texture_pools.Get(serial);
+    case ObjectKind::SamplerPool:
+        return impl.sampler_pools.Get(serial);
+    case ObjectKind::Texture:
+        return impl.textures.Get(serial);
+    case ObjectKind::Sampler:
+        return impl.samplers.Get(serial);
+    case ObjectKind::Buffer:
+        return impl.buffers.Get(serial);
+    case ObjectKind::Program:
+        return impl.programs.Get(serial);
+    case ObjectKind::Sync:
+        return impl.syncs.Get(serial);
+    case ObjectKind::Event:
+        return impl.events.Get(serial);
+    case ObjectKind::Window:
+        return impl.windows.Get(serial);
+    case ObjectKind::Invalid:
+        break;
+    }
+    return nullptr;
+}
+
+RecorderSaveState::CommandBuffer CaptureCommandBuffer(const CommandBufferObject& cb) {
+    RecorderSaveState::CommandBuffer out;
+    out.serial = cb.serial;
+    out.bindings_va = cb.bindings_va;
+    out.callback = cb.callback;
+    out.callback_data = cb.callback_data;
+    out.cur = cb.cur;
+    out.end = cb.end;
+    out.piece_start = cb.piece_start;
+    out.used = cb.used;
+    out.begin = cb.begin;
+    out.last_record = static_cast<u64>(cb.last_record);
+    out.control_size = cb.control_size;
+    out.copy_row_stride = cb.copy_row_stride;
+    out.copy_image_stride = cb.copy_image_stride;
+    out.tex_base = cb.tex_base;
+    out.samp_base = cb.samp_base;
+    out.recording = cb.recording;
+    out.has_calls = cb.index.has_calls ? 1 : 0;
+    out.index_end = static_cast<u64>(cb.index.end);
+    out.pieces.reserve(cb.pieces.size() * 2);
+    for (const auto& [piece_begin, piece_end] : cb.pieces) {
+        out.pieces.push_back(piece_begin);
+        out.pieces.push_back(piece_end);
+    }
+    out.words.assign(cb.words.begin(), cb.words.end());
+    out.index_expand.assign(cb.index.expand.begin(), cb.index.expand.end());
+    out.index_uniforms.assign(cb.index.uniforms.begin(), cb.index.uniforms.end());
+    out.refs = cb.refs;
+    out.actions.reserve(cb.actions.size());
+    for (const Action& action : cb.actions) {
+        out.actions.push_back(RecorderSaveState::Action{action.word,
+                                                        static_cast<u32>(action.kind), action.a,
+                                                        action.c, action.d});
+    }
+    return out;
+}
+
+}
+
+bool Recorder::WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason) {
+    using std::chrono::duration_cast;
+    using std::chrono::nanoseconds;
+    const auto start = std::chrono::steady_clock::now();
+    const auto left = [&] {
+        const auto spent = duration_cast<nanoseconds>(std::chrono::steady_clock::now() - start);
+        return (std::max)(nanoseconds{std::chrono::milliseconds{1}}, timeout - spent);
+    };
+    FlushDestroys();
+    const u64 last = LastSeq();
+    if (!WaitForSeq(last, timeout)) {
+        reason = fmt::format("submission {} did not complete (completed {})", last,
+                             CompletedSeq());
+        return false;
+    }
+    if (!impl->sink.WaitIdleForSaveState(left(), reason)) {
+        return false;
+    }
+    FlushDestroys();
+    if (!impl->sink.WaitIdleForSaveState(left(), reason)) {
+        return false;
+    }
+    {
+        std::lock_guard lock{impl->completion_mutex};
+        if (!impl->pending.empty()) {
+            reason = fmt::format("{} submissions still wait for their completion actions (first "
+                                 "seq {}, completed {})",
+                                 impl->pending.size(), impl->pending.front().seq,
+                                 impl->completed_seq.load());
+            return false;
+        }
+    }
+    if (LastSeq() != last) {
+        reason = "a submission was made while waiting (a guest thread is not paused)";
+        return false;
+    }
+    return true;
+}
+
+RecorderSaveState Recorder::CaptureSaveState() {
+    Impl& im = *impl;
+    RecorderSaveState out;
+    const auto add = [&out](u64 serial, bool finalized) {
+        out.objects.push_back(RecorderSaveState::Object{serial, finalized ? 1U : 0U, 0});
+    };
+    {
+        std::lock_guard retire{im.retire_mutex};
+        im.devices.ForEachLive([&](DeviceObject& o) { add(o.serial, false); });
+        im.queues.ForEachLive([&](QueueObject& o) {
+            add(o.serial, false);
+            out.queues.push_back(RecorderSaveState::Queue{o.serial, o.last_seq.load(), o.index, 0});
+        });
+        im.command_buffers.ForEachLive([&](CommandBufferObject& o) {
+            add(o.serial, false);
+            out.command_buffers.push_back(CaptureCommandBuffer(o));
+        });
+        im.memory_pools.ForEachLive([&](MemoryPoolObject& o) {
+            add(o.serial, o.finalized);
+            out.memory_pools.push_back(
+                RecorderSaveState::Pool{o.serial, o.address, o.size, o.flags, 0});
+        });
+        im.texture_pools.ForEachLive([&](DescriptorPoolObject& o) {
+            add(o.serial, false);
+            out.texture_pools.push_back(RecorderSaveState::DescriptorPool{o.serial, o.base, o.count});
+        });
+        im.sampler_pools.ForEachLive([&](DescriptorPoolObject& o) {
+            add(o.serial, false);
+            out.sampler_pools.push_back(RecorderSaveState::DescriptorPool{o.serial, o.base, o.count});
+        });
+        im.textures.ForEachLive([&](TextureObject& o) { add(o.serial, o.finalized); });
+        im.samplers.ForEachLive([&](SamplerObject& o) { add(o.serial, o.finalized); });
+        im.buffers.ForEachLive([&](BufferObject& o) { add(o.serial, false); });
+        im.programs.ForEachLive([&](ProgramObject& o) { add(o.serial, o.finalized); });
+        im.syncs.ForEachLive([&](SyncObject& o) {
+            add(o.serial, false);
+            out.syncs.push_back(RecorderSaveState::Sync{o.serial, o.fence_seq.load()});
+        });
+        im.events.ForEachLive([&](EventObject& o) {
+            add(o.serial, false);
+            out.events.push_back(RecorderSaveState::Event{o.serial, o.address});
+        });
+        im.windows.ForEachLive([&](WindowObject& o) {
+            add(o.serial, false);
+            RecorderSaveState::Window window{};
+            window.serial = o.serial;
+            window.count = o.count;
+            window.interval = o.interval;
+            window.crop = o.crop;
+            for (size_t i = 0; i < 4; ++i) {
+                window.slot_seq[i] = o.slot_seq[i].load();
+            }
+            out.windows.push_back(window);
+        });
+    }
+    std::sort(out.objects.begin(), out.objects.end(),
+              [](const RecorderSaveState::Object& a, const RecorderSaveState::Object& b) {
+                  return a.serial < b.serial;
+              });
+    out.texture_table = im.texture_table.Entries();
+    out.sampler_table = im.sampler_table.Entries();
+    out.next_seq = im.next_seq.load();
+    out.completed_seq = im.completed_seq.load();
+    out.synthetic_cursor = im.synthetic_cursor.load();
+    out.virtual_pool_cursor = im.virtual_pool_cursor.load();
+    out.next_queue_index = im.next_queue_index.load();
+    {
+        std::lock_guard lock{im.lists_mutex};
+        u64 fingerprint = 0xcbf29ce484222325ULL;
+        const auto mix = [&fingerprint](u64 value) {
+            fingerprint = (fingerprint ^ value) * 0x100000001b3ULL;
+        };
+        for (const auto& [handle, entry] : im.lists) {
+            ++out.lists;
+            if (handle >= SYNTHETIC_BASE) {
+                ++out.synthetic_lists;
+            }
+            mix(handle);
+            mix(static_cast<u64>(reinterpret_cast<std::uintptr_t>(entry.list.get())));
+            mix(entry.list ? static_cast<u64>(entry.list->words.size()) : 0);
+        }
+        out.list_fingerprint = fingerprint;
+    }
+    return out;
+}
+
+std::string Recorder::CheckSaveState(const RecorderSaveState& saved) {
+    Impl& im = *impl;
+    u64 gone = 0;
+    u64 finalized_since = 0;
+    std::string first;
+    {
+        std::lock_guard retire{im.retire_mutex};
+        for (const RecorderSaveState::Object& object : saved.objects) {
+            if (FindLiveObject(im, object.serial) == nullptr) {
+                if (gone++ == 0 && first.empty()) {
+                    first = fmt::format("object {:#x} (kind {}) is gone", object.serial,
+                                        static_cast<u32>(SerialKind(object.serial)));
+                }
+                continue;
+            }
+            const SinkObject* state = im.StateOf(object.serial);
+            if (state != nullptr && state->finalized && object.finalized == 0) {
+                if (finalized_since++ == 0 && first.empty()) {
+                    first = fmt::format("object {:#x} (kind {}) was finalized", object.serial,
+                                        static_cast<u32>(SerialKind(object.serial)));
+                }
+            }
+        }
+    }
+    u64 refs_gone = 0;
+    for (const RecorderSaveState::CommandBuffer& cb : saved.command_buffers) {
+        for (const u64 ref : cb.refs) {
+            if (FindLiveObject(im, ref) == nullptr) {
+                ++refs_gone;
+            }
+        }
+    }
+    if (gone == 0 && finalized_since == 0 && refs_gone == 0) {
+        return {};
+    }
+    return fmt::format(
+        "{} of the {} objects the save state names are gone, {} were finalized since the save, "
+        "{} references of open recordings are gone (first: {}); this build can only put the "
+        "state back over the same live objects (a same-boot load before the game drops them)",
+        gone, saved.objects.size(), finalized_since, refs_gone, first.empty() ? "-" : first);
+}
+
+std::string Recorder::ApplySaveState(const RecorderSaveState& saved) {
+    Impl& im = *impl;
+    for (const RecorderSaveState::Sync& sync : saved.syncs) {
+        if (SyncObject* object = im.syncs.Get(sync.serial)) {
+            object->fence_seq.store(sync.fence_seq);
+        }
+    }
+    for (const RecorderSaveState::Queue& queue : saved.queues) {
+        if (QueueObject* object = im.queues.Get(queue.serial)) {
+            object->last_seq.store(queue.last_seq);
+        }
+    }
+    for (const RecorderSaveState::Window& window : saved.windows) {
+        if (WindowObject* object = im.windows.Get(window.serial)) {
+            std::lock_guard lock{im.sink_mutex};
+            object->interval = window.interval;
+            object->crop = window.crop;
+            for (size_t i = 0; i < 4; ++i) {
+                object->slot_seq[i].store(window.slot_seq[i]);
+            }
+        }
+    }
+
+    u64 restored_recordings = 0;
+    u64 dropped_recordings = 0;
+    for (const RecorderSaveState::CommandBuffer& saved_cb : saved.command_buffers) {
+        CommandBufferObject* cb = im.command_buffers.Get(saved_cb.serial);
+        if (cb == nullptr) {
+            continue;
+        }
+        if (cb->recording != 0 || !cb->refs.empty()) {
+            im.ReleaseRefs(cb->refs);
+            ++dropped_recordings;
+        }
+        cb->bindings_va = saved_cb.bindings_va;
+        cb->callback = saved_cb.callback;
+        cb->callback_data = saved_cb.callback_data;
+        cb->cur = saved_cb.cur;
+        cb->end = saved_cb.end;
+        cb->piece_start = saved_cb.piece_start;
+        cb->used = saved_cb.used;
+        cb->begin = saved_cb.begin;
+        cb->recording = saved_cb.recording;
+        cb->pieces.clear();
+        for (size_t i = 0; i + 1 < saved_cb.pieces.size(); i += 2) {
+            cb->pieces.emplace_back(saved_cb.pieces[i], saved_cb.pieces[i + 1]);
+        }
+        cb->words.assign(saved_cb.words.begin(), saved_cb.words.end());
+        cb->index = {};
+        cb->index.end = static_cast<size_t>(saved_cb.index_end);
+        cb->index.expand.assign(saved_cb.index_expand.begin(), saved_cb.index_expand.end());
+        cb->index.uniforms.assign(saved_cb.index_uniforms.begin(), saved_cb.index_uniforms.end());
+        cb->index.has_calls = saved_cb.has_calls != 0;
+        cb->last_record = static_cast<size_t>(saved_cb.last_record);
+        cb->refs = saved_cb.refs;
+        for (const u64 ref : cb->refs) {
+            if (SinkObject* state = im.StateOf(ref)) {
+                state->list_refs.fetch_add(1);
+            }
+        }
+        cb->ref_cache.fill(0);
+        cb->actions.clear();
+        for (const RecorderSaveState::Action& action : saved_cb.actions) {
+            Action restored;
+            restored.word = action.word;
+            restored.kind = static_cast<Action::Kind>(action.kind);
+            restored.a = action.a;
+            restored.c = action.c;
+            restored.d = action.d;
+            cb->actions.push_back(restored);
+        }
+        cb->tex_base = saved_cb.tex_base;
+        cb->samp_base = saved_cb.samp_base;
+        cb->copy_row_stride = saved_cb.copy_row_stride;
+        cb->copy_image_stride = saved_cb.copy_image_stride;
+        cb->control_size = saved_cb.control_size;
+        if (saved_cb.recording != 0) {
+            ++restored_recordings;
+        }
+    }
+
+    const auto restore_table = [&im](DescriptorTable& table, const std::vector<u64>& entries) {
+        const std::vector<u64> current = table.Entries();
+        u64 changed = 0;
+        const size_t count = (std::max)(current.size(), entries.size());
+        for (size_t i = 0; i < count; ++i) {
+            const u64 want = i < entries.size() ? entries[i] : 0;
+            const u64 have = i < current.size() ? current[i] : 0;
+            if (want != have) {
+                SetDescriptorSlot(im, table, 0, static_cast<u32>(i), want);
+                ++changed;
+            }
+        }
+        return changed;
+    };
+    const u64 texture_slots = restore_table(im.texture_table, saved.texture_table);
+    const u64 sampler_slots = restore_table(im.sampler_table, saved.sampler_table);
+
+    constexpr u32 CpuNoAccessFlag = 0x1;
+    constexpr u32 VirtualPoolFlag = 0x200;
+    u64 pools = 0;
+    u64 pool_bytes = 0;
+    u64 gpu_only_pools = 0;
+    {
+        std::lock_guard lock{im.sink_mutex};
+        for (const RecorderSaveState::Event& event : saved.events) {
+            im.sink.NotifyEventCpu(event.address, EventCpuChange::Forget, 0);
+        }
+        for (const RecorderSaveState::Pool& pool : saved.memory_pools) {
+            if ((pool.flags & VirtualPoolFlag) != 0 || pool.size == 0) {
+                continue;
+            }
+            if ((pool.flags & CpuNoAccessFlag) != 0) {
+                ++gpu_only_pools;
+                continue;
+            }
+            im.sink.NotifyCpuWrite(pool.address, pool.size);
+            ++pools;
+            pool_bytes += pool.size;
+        }
+    }
+    FlushDestroys();
+    return fmt::format("{} syncs, {} queues, {} windows, {} command buffers ({} open recordings "
+                       "restored, {} newer ones dropped), descriptor slots changed: {} texture, "
+                       "{} sampler; {} event words re-read; {} pools ({} MiB) re-checked against "
+                       "guest memory, {} CPU-no-access pools keep their current GPU contents",
+                       saved.syncs.size(), saved.queues.size(), saved.windows.size(),
+                       saved.command_buffers.size(), restored_recordings, dropped_recordings,
+                       texture_slots, sampler_slots, saved.events.size(), pools, pool_bytes >> 20,
+                       gpu_only_pools);
+}
+
 }

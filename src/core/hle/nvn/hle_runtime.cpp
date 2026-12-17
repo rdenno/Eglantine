@@ -433,7 +433,9 @@ void Runtime::Dispatch(Core::System& system, Kernel::Svc::ThreadContext& ctx, Ha
         return;
     }
     Call call{*this, &system, ctx, *memory, *recorder};
+    calls_in_progress.fetch_add(1, std::memory_order_acq_rel);
     handler(call);
+    calls_in_progress.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void Runtime::Run(Kernel::Svc::ThreadContext& ctx, VideoCommon::Nvn::GuestMemory& memory_,
@@ -630,6 +632,7 @@ void Runtime::ResetForNewProcess() {
     }
     waiter_count = 0;
     waiters.clear();
+    calls_in_progress = 0;
     stopped.store(false, std::memory_order_release);
 }
 

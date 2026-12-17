@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 #include "common/common_types.h"
 #include "video_core/nvn/guest_memory.h"
@@ -131,6 +133,100 @@ struct SyncState {
 
 enum class SyncWaitResult { AlreadySignaled, ConditionSatisfied, TimeoutExpired, Failed };
 
+struct RecorderSaveState {
+    struct Object {
+        u64 serial;
+        u32 finalized;
+        u32 pad;
+    };
+    struct Pool {
+        u64 serial;
+        u64 address;
+        u64 size;
+        u32 flags;
+        u32 pad;
+    };
+    struct DescriptorPool {
+        u64 serial;
+        u32 base;
+        u32 count;
+    };
+    struct Sync {
+        u64 serial;
+        u64 fence_seq;
+    };
+    struct Queue {
+        u64 serial;
+        u64 last_seq;
+        u32 index;
+        u32 pad;
+    };
+    struct Event {
+        u64 serial;
+        u64 address;
+    };
+    struct Window {
+        u64 serial;
+        u32 count;
+        u32 interval;
+        PresentCrop crop;
+        u64 slot_seq[4];
+    };
+    struct Action {
+        u32 word;
+        u32 kind;
+        u64 a;
+        u32 c;
+        u32 d;
+    };
+    struct CommandBuffer {
+        u64 serial{};
+        u64 bindings_va{};
+        u64 callback{};
+        u64 callback_data{};
+        u64 cur{};
+        u64 end{};
+        u64 piece_start{};
+        u64 used{};
+        u64 begin{};
+        u64 last_record{};
+        u64 control_size{};
+        s64 copy_row_stride{};
+        s64 copy_image_stride{};
+        u32 tex_base{};
+        u32 samp_base{};
+        u8 recording{};
+        u8 has_calls{};
+        u64 index_end{};
+        std::vector<u64> pieces;
+        std::vector<u64> words;
+        std::vector<u64> index_expand;
+        std::vector<u64> index_uniforms;
+        std::vector<u64> refs;
+        std::vector<Action> actions;
+    };
+
+    std::vector<Object> objects;
+    std::vector<Pool> memory_pools;
+    std::vector<DescriptorPool> texture_pools;
+    std::vector<DescriptorPool> sampler_pools;
+    std::vector<Sync> syncs;
+    std::vector<Queue> queues;
+    std::vector<Event> events;
+    std::vector<Window> windows;
+    std::vector<CommandBuffer> command_buffers;
+    std::vector<u64> texture_table;
+    std::vector<u64> sampler_table;
+    u64 next_seq{};
+    u64 completed_seq{};
+    u64 synthetic_cursor{};
+    u64 virtual_pool_cursor{};
+    u32 next_queue_index{};
+    u64 lists{};
+    u64 synthetic_lists{};
+    u64 list_fingerprint{};
+};
+
 struct ShaderStageInput {
     u64 data_address;
     u64 control_address;
@@ -174,6 +270,11 @@ public:
     void SetCompletionObserver(std::function<void(u64 seq)> observer);
     void SetQueueFinishObserver(std::function<void(u64)> observer);
     void FlushDestroys();
+
+    bool WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason);
+    [[nodiscard]] RecorderSaveState CaptureSaveState();
+    [[nodiscard]] std::string CheckSaveState(const RecorderSaveState& saved);
+    std::string ApplySaveState(const RecorderSaveState& saved);
 
     bool MemoryPoolInitialize(u64 pool_va, u64 storage_va, u64 size, u32 flags);
     void MemoryPoolFinalize(u64 pool_va);

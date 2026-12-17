@@ -193,6 +193,20 @@ public:
         free_slots.push_back(index);
     }
 
+    template <typename Fn>
+    void ForEachLive(Fn&& fn) {
+        std::lock_guard lock{mutex};
+        for (u32 index = 0; index < next_index; ++index) {
+            const Chunk* chunk = chunks[index / CHUNK_SLOTS].load(std::memory_order_acquire);
+            if (!chunk) {
+                continue;
+            }
+            if (T* object = chunk->slots[index % CHUNK_SLOTS].object.load(std::memory_order_acquire)) {
+                fn(*object);
+            }
+        }
+    }
+
 private:
     static constexpr u32 CHUNK_SLOTS = 1024;
     static constexpr u32 MAX_CHUNKS = 4096;
@@ -397,6 +411,14 @@ public:
         return removed;
     }
     [[nodiscard]] IdSnapshot Snapshot();
+    [[nodiscard]] std::vector<u64> Entries() {
+        std::lock_guard lock{mutex};
+        size_t size = entries.size();
+        while (size > 0 && entries[size - 1] == 0) {
+            --size;
+        }
+        return std::vector<u64>(entries.begin(), entries.begin() + size);
+    }
 
 private:
     struct Range {

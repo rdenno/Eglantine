@@ -823,6 +823,31 @@ void Bridge::Activate(const void* owner_, u64 base, u64 title) {
     }
 }
 
+Bridge::SaveStateView Bridge::CaptureSaveState() {
+    SaveStateView view;
+    view.region_base = region_base;
+    view.title_id = title_id;
+    view.build_id = build_id;
+    view.hle_state = hle_state.load(std::memory_order_acquire);
+    view.binding_queues = binding_queues;
+    view.sdk_table_size = sdk_table_size;
+    {
+        std::scoped_lock lock{frame_mutex};
+        view.open_wrapped_calls = shadow_frames.size();
+    }
+    std::scoped_lock lock{thunk_mutex};
+    view.next_slot = next_slot.load(std::memory_order_acquire);
+    for (u32 index = 0; index < view.next_slot && index < Thunk::SlotCount; ++index) {
+        const Slot& slot = slots[index];
+        const u8 kind = slot.kind.load(std::memory_order_acquire);
+        if (kind == static_cast<u8>(SlotKind::Free)) {
+            continue;
+        }
+        view.slots.push_back({index, kind, slot.function_id, slot.span, slot.name});
+    }
+    return view;
+}
+
 bool Bridge::Handle(Core::System& system, Kernel::KThread* thread, Core::ArmInterface& cpu,
                     u32 svc) {
     if (svc < Thunk::SvcBase || svc >= Thunk::SvcBase + Thunk::SlotCount) {

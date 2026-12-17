@@ -2028,6 +2028,20 @@ void ClearTextureBindings() {
     bindings.clear();
 }
 
+std::vector<TextureBindingEntry> SnapshotTextureBindings() {
+    std::vector<TextureBindingEntry> out;
+    {
+        std::lock_guard lock{bindings_mutex};
+        out.reserve(bindings.size());
+        for (const auto& [serial, binding] : bindings) {
+            out.push_back({serial, binding.pool_va, binding.address});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const TextureBindingEntry& a,
+                                         const TextureBindingEntry& b) { return a.serial < b.serial; });
+    return out;
+}
+
 void RegisterTextureFunctions(Registry& registry) {
     NVN_HLE(registry, nvnTextureBuilderSetDefaults);
     NVN_HLE(registry, nvnTextureBuilderSetDevice);
