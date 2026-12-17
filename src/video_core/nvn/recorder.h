@@ -249,7 +249,41 @@ struct RecorderSaveState {
     u64 lists{};
     u64 synthetic_lists{};
     u64 list_fingerprint{};
+
+    struct DescriptorPoolMemory {
+        u64 serial;
+        u64 pool_serial;
+        u64 offset;
+    };
+    struct WindowTextures {
+        u64 serial;
+        u64 textures[4];
+    };
+    struct ProgramControl {
+        u64 serial;
+        u32 stage;
+        u32 size;
+        u64 offset;
+    };
+    std::vector<DescriptorPoolMemory> descriptor_pool_memory;
+    std::vector<WindowTextures> window_textures;
+    std::vector<ProgramControl> program_controls;
+    std::vector<u8> program_control_bytes;
+    std::vector<u32> slab_generations;
+    u64 lru_clock{};
+    u64 presents_stat{};
 };
+
+struct RecorderListStats {
+    u64 lists{};
+    u64 synthetic{};
+    u64 words{};
+    u64 refs{};
+    u64 raw_bytes{};
+    u64 chunks{};
+};
+
+[[nodiscard]] std::string CheckFreshRecorderSaveState(const RecorderSaveState& saved);
 
 struct ShaderStageInput {
     u64 data_address;
@@ -299,6 +333,11 @@ public:
     [[nodiscard]] RecorderSaveState CaptureSaveState();
     [[nodiscard]] std::string CheckSaveState(const RecorderSaveState& saved);
     std::string ApplySaveState(const RecorderSaveState& saved);
+    RecorderListStats CaptureListsForSaveState(
+        u64 chunk_bytes, const std::function<bool(std::span<const u8>)>& emit);
+    std::string ApplyFreshSaveState(
+        const RecorderSaveState& saved, size_t list_chunks,
+        const std::function<bool(size_t, std::vector<u8>&)>& read_chunk, std::string& error);
 
     bool MemoryPoolInitialize(u64 pool_va, u64 storage_va, u64 size, u32 flags);
     void MemoryPoolFinalize(u64 pool_va);
