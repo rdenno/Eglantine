@@ -37,6 +37,7 @@
 #include "core/hle/nvn/bridge.h"
 #include "core/hle/nvn/function_table.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/savestate/enabled.h"
 #include "core/memory.h"
 #include "core/memory/page_tracker.h"
 #include "video_core/gpu.h"
@@ -433,9 +434,14 @@ void Runtime::Dispatch(Core::System& system, Kernel::Svc::ThreadContext& ctx, Ha
         return;
     }
     Call call{*this, &system, ctx, *memory, *recorder};
-    calls_in_progress.fetch_add(1, std::memory_order_acq_rel);
+    const bool count_call = Core::SaveState::Enabled();
+    if (count_call) {
+        calls_in_progress.fetch_add(1, std::memory_order_acq_rel);
+    }
     handler(call);
-    calls_in_progress.fetch_sub(1, std::memory_order_acq_rel);
+    if (count_call) {
+        calls_in_progress.fetch_sub(1, std::memory_order_acq_rel);
+    }
 }
 
 void Runtime::Run(Kernel::Svc::ThreadContext& ctx, VideoCommon::Nvn::GuestMemory& memory_,
