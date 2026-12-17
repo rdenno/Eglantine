@@ -209,6 +209,11 @@ public:
         std::vector<SaveSlot> slots;
     };
     [[nodiscard]] SaveStateView CaptureSaveState();
+    [[nodiscard]] std::string CheckFreshSaveState(u32 saved_next_slot,
+                                                  std::span<const SaveSlot> saved,
+                                                  bool saved_binding_queues);
+    bool RestoreSaveState(Core::System* system, u32 saved_next_slot,
+                          std::span<const SaveSlot> saved);
     [[nodiscard]] size_t OpenWrappedCalls() {
         std::scoped_lock lock{frame_mutex};
         return shadow_frames.size();

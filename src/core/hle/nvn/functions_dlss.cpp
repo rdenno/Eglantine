@@ -889,6 +889,17 @@ void nvnCommandBufferEvaluateDlss(Call& c) {
 
 }
 
+u32 NextDlssNetworkHandle() {
+    return next_network_handle.load(std::memory_order_relaxed);
+}
+
+void RaiseNextDlssNetworkHandle(u32 at_least) {
+    u32 current = next_network_handle.load(std::memory_order_relaxed);
+    while (current < at_least &&
+           !next_network_handle.compare_exchange_weak(current, at_least, std::memory_order_relaxed)) {
+    }
+}
+
 void RegisterDlssFunctions(Registry& registry) {
     NVN_HLE(registry, nvnDlssNetworkBuilderSetDefaults);
     NVN_HLE(registry, nvnDlssNetworkBuilderSetDevice);

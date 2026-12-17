@@ -450,6 +450,15 @@ void Runtime::Run(Kernel::Svc::ThreadContext& ctx, VideoCommon::Nvn::GuestMemory
     handler(call);
 }
 
+void Runtime::RunWithCallForSaveState(Core::System& system, const std::function<void(Call&)>& fn) {
+    if (recorder == nullptr || memory == nullptr) {
+        return;
+    }
+    Kernel::Svc::ThreadContext ctx{};
+    Call call{*this, &system, ctx, *memory, *recorder};
+    fn(call);
+}
+
 void Runtime::Shutdown() {
     if (stopped.exchange(true, std::memory_order_acq_rel)) {
         return;

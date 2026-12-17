@@ -758,6 +758,10 @@ void nvnQueuePresentTexture(Call& c) {
 
 }
 
+void RestoreWindowHdrRequest(Call& c, u64 window, u32 color_space) {
+    PublishWindowRequest(c, window, color_space, window + WindowHdrDisplayMetadata);
+}
+
 void RegisterWindowFunctions(Registry& registry) {
     NVN_HLE(registry, nvnWindowBuilderSetDefaults);
     NVN_HLE(registry, nvnWindowBuilderSetDevice);
