@@ -459,6 +459,10 @@ void Runtime::RunWithCallForSaveState(Core::System& system, const std::function<
     fn(call);
 }
 
+std::unique_lock<std::mutex> Runtime::PauseHeartbeatForSaveState() {
+    return std::unique_lock<std::mutex>{heartbeat_mutex};
+}
+
 void Runtime::Shutdown() {
     if (stopped.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -513,6 +517,10 @@ void Runtime::HeartbeatLoop(std::stop_token token) {
         }
         if (token.stop_requested() || recorder == nullptr) {
             break;
+        }
+        std::unique_lock heartbeat_lock{heartbeat_mutex, std::try_to_lock};
+        if (!heartbeat_lock.owns_lock()) {
+            continue;
         }
         const VideoCommon::Nvn::RecorderStats s = recorder->Stats();
         u64 replay_ops_unsupported = 0;

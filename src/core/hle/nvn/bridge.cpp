@@ -553,7 +553,7 @@ std::string_view Bridge::FunctionName(u32 function_id) const {
 s32 Bridge::AllocateSlot(u32 count) {
     std::scoped_lock lock{alloc_mutex};
     const u32 index = next_slot.load(std::memory_order_relaxed);
-    if (count > Thunk::ReturnSlot - index) {
+    if (index >= Thunk::ReturnSlot || count > Thunk::ReturnSlot - index) {
         return -1;
     }
     next_slot.store(index + count, std::memory_order_release);
@@ -853,6 +853,10 @@ std::string Bridge::CheckFreshSaveState(u32 saved_next_slot, std::span<const Sav
     const SaveStateView now = CaptureSaveState();
     if (now.hle_state != 0) {
         return fmt::format("the HLE of this boot already ran (state {})", now.hle_state);
+    }
+    if (saved_next_slot > Thunk::ReturnSlot) {
+        return fmt::format("the saved boot took {} thunk slots, past the {} slot limit",
+                           saved_next_slot, Thunk::ReturnSlot);
     }
     if (now.next_slot > saved_next_slot) {
         return fmt::format("this boot's sdk took {} thunk slots at load, the saved boot {} in all",
@@ -1251,7 +1255,7 @@ std::string_view Bridge::SlotName(u32 slot) const {
 
 std::vector<Bridge::Row> Bridge::CensusRows() const {
     std::map<std::string, u64> by_name;
-    const u32 count = next_slot.load(std::memory_order_acquire);
+    const u32 count = (std::min)(next_slot.load(std::memory_order_acquire), Thunk::SlotCount);
     for (u32 i = 0; i < count; ++i) {
         const SlotKind kind = GetSlotKind(i);
         if (kind == SlotKind::Free || kind == SlotKind::Return) {
