@@ -84,6 +84,10 @@ struct Object {
 template <typename T>
 class Slab {
 public:
+    static constexpr u32 CHUNK_SLOTS = 1024;
+    static constexpr u32 MAX_CHUNKS = 4096;
+    static constexpr u32 MAX_SLOTS = CHUNK_SLOTS * MAX_CHUNKS;
+
     explicit Slab(ObjectKind kind_) : kind{kind_} {}
 
     ~Slab() {
@@ -342,9 +346,6 @@ public:
     }
 
 private:
-    static constexpr u32 CHUNK_SLOTS = 1024;
-    static constexpr u32 MAX_CHUNKS = 4096;
-
     struct Slot {
         std::atomic<u32> generation{1};
         std::atomic<T*> object{nullptr};

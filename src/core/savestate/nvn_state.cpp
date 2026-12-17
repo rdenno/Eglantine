@@ -7,10 +7,12 @@
 #include <span>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <fmt/format.h>
 
+#include "common/hdr.h"
 #include "common/logging.h"
 #include "common/zstd_compression.h"
 #include "core/core.h"
@@ -93,6 +95,7 @@ struct Snapshot {
 };
 
 constexpr u64 ListChunkBytes = u64{64} << 20;
+constexpr u64 MaxListChunkBytes = u64{512} << 20;
 constexpr s32 ListCompressionLevel = 1;
 
 bool DoCount(Archive& ar, u64& count, size_t size, u64 min_bytes) {
@@ -258,8 +261,12 @@ void ReadLists(Archive& ar, Snapshot& s) {
         u64 size = 0;
         ar.Do(raw_size);
         ar.Do(size);
-        if (!ar.Ok() || size > ar.Remaining() || raw_size > (u64{1} << 36)) {
+        if (!ar.Ok() || size > ar.Remaining()) {
             ar.Fail("NVNH: recorded-list chunk exceeds the remaining data");
+            return;
+        }
+        if (raw_size > MaxListChunkBytes) {
+            ar.Fail("NVNH: recorded-list chunk exceeds the raw size limit");
             return;
         }
         const std::span<const u8> compressed = ar.ReadSpan(static_cast<size_t>(size));
@@ -312,6 +319,16 @@ void CaptureHost(Snapshot& s) {
     s.pool_table = Core::NvnHle::Hle::SnapshotPoolTable();
     s.texture_bindings = Core::NvnHle::Hle::SnapshotTextureBindings();
     s.event_storage = Core::NvnHle::Hle::SnapshotEventStorage();
+}
+
+std::string CheckWindows(const Snapshot& s) {
+    for (const SavedWindow& window : s.windows) {
+        if (window.count > 4 || window.active_count > window.count) {
+            return fmt::format("window {:#x} has invalid texture count {}/{}", window.va,
+                               window.active_count, window.count);
+        }
+    }
+    return {};
 }
 
 std::string CheckSlots(const Snapshot& s, const Bridge::SaveStateView& now) {
@@ -409,6 +426,23 @@ void ApplyRuntime(Runtime& runtime, VideoCommon::Nvn::Recorder& recorder, const 
     }
 }
 
+void RestoreHdrRequest(Core::System& system, Runtime& runtime, const Snapshot& s) {
+    if (const u64 producer = s.header.guest_request_producer; producer != 0) {
+        u32 color_space = 0;
+        for (const SavedWindow& window : s.windows) {
+            if (window.va == producer) {
+                color_space = window.color_space;
+                break;
+            }
+        }
+        runtime.RunWithCallForSaveState(system, [producer, color_space](auto& c) {
+            Core::NvnHle::Hle::RestoreWindowHdrRequest(c, producer, color_space);
+        });
+    } else if (Common::Hdr::GetGuestRequest().has_metadata) {
+        Common::Hdr::PublishGuestRequest({});
+    }
+}
+
 Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const LoadContext& ctx) {
     Bridge& bridge = Bridge::Instance();
     Runtime& runtime = Runtime::Instance();
@@ -453,13 +487,18 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
                       s.header.hle_state, s.header.open_wrapped_calls);
             return Result::Unsupported;
         }
+        if (const std::string windows = CheckWindows(s); !windows.empty()) {
+            LOG_ERROR(Core, "Save state: NVNH {}", windows);
+            return Result::Corrupt;
+        }
         if (const std::string slots = bridge.CheckFreshSaveState(
                 s.header.next_slot, s.slots, s.header.binding_queues != 0);
             !slots.empty()) {
             LOG_ERROR(Core, "Save state: NVNH thunk slots: {}", slots);
             return Result::LayoutMismatch;
         }
-        if (const std::string refused = VideoCommon::Nvn::CheckFreshRecorderSaveState(s.recorder);
+        if (const std::string refused = VideoCommon::Nvn::CheckFreshRecorderSaveState(
+                s.recorder, bridge.BindingQueues());
             !refused.empty()) {
             LOG_ERROR(Core,
                       "Save state: NVNH this state can't be loaded into a fresh boot yet: {} (a "
@@ -469,7 +508,21 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
         }
         u64 raw = 0;
         u64 compressed = 0;
+        std::unordered_set<u64> seen_lists;
+        std::string list_error;
         for (const Snapshot::ListChunk& chunk : s.list_chunks) {
+            const auto decompressed = Common::Compression::TryDecompressDataZSTD(
+                chunk.compressed, static_cast<size_t>(chunk.raw_size));
+            if (!decompressed || decompressed->size() != chunk.raw_size) {
+                LOG_ERROR(Core,
+                          "Save state: NVNH recorded-list chunk is corrupt (expected {} bytes)",
+                          chunk.raw_size);
+                return Result::Corrupt;
+            }
+            if (!VideoCommon::Nvn::CheckFreshListChunk(*decompressed, seen_lists, list_error)) {
+                LOG_ERROR(Core, "Save state: NVNH recorded command lists: {}", list_error);
+                return Result::Corrupt;
+            }
             raw += chunk.raw_size;
             compressed += chunk.compressed.size();
         }
@@ -505,17 +558,7 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
     Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
     Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
     Core::NvnHle::Hle::RaiseNextDlssNetworkHandle(s.dlss_next_network_handle);
-    if (const u64 producer = s.header.guest_request_producer; producer != 0) {
-        u32 color_space = 0;
-        for (const SavedWindow& window : s.windows) {
-            if (window.va == producer) {
-                color_space = window.color_space;
-            }
-        }
-        runtime.RunWithCallForSaveState(system, [producer, color_space](auto& c) {
-            Core::NvnHle::Hle::RestoreWindowHdrRequest(c, producer, color_space);
-        });
-    }
+    RestoreHdrRequest(system, runtime, s);
     LOG_INFO(Core, "Save state: NVNH fresh-boot load: {} thunk slots, {} windows; recorder: {}",
              s.slots.size(), s.windows.size(), summary);
     LOG_WARNING(Core,
@@ -528,7 +571,7 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
                  s.dlss_next_network_handle);
     }
     if (!error.empty()) {
-        LOG_ERROR(Core, "Save state: NVNH recorded command lists: {}", error);
+        LOG_ERROR(Core, "Save state: NVNH {}", error);
         return Result::Corrupt;
     }
     return Result::Success;
@@ -610,13 +653,16 @@ Result Save(Core::System& system, Archive& ar) {
         return Result::Unsupported;
     }
     Snapshot s;
-    CaptureHost(s);
-    if (s.header.hle_state != 1) {
-        LOG_ERROR(Core, "Save state: NVNH the HLE is not confirmed active (state {})",
-                  s.header.hle_state);
-        return Result::Unsupported;
+    {
+        const auto heartbeat_pause = Runtime::Instance().PauseHeartbeatForSaveState();
+        CaptureHost(s);
+        if (s.header.hle_state != 1) {
+            LOG_ERROR(Core, "Save state: NVNH the HLE is not confirmed active (state {})",
+                      s.header.hle_state);
+            return Result::Unsupported;
+        }
+        s.recorder = recorder->CaptureSaveState();
     }
-    s.recorder = recorder->CaptureSaveState();
     if (s.recorder.completed_seq < s.recorder.next_seq) {
         LOG_ERROR(Core, "Save state: NVNH submissions up to {} are not complete ({}) after the drain",
                   s.recorder.next_seq, s.recorder.completed_seq);
@@ -650,7 +696,6 @@ Result Save(Core::System& system, Archive& ar) {
 }
 
 Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& ctx) {
-    static_cast<void>(system);
     Snapshot s;
     Serialize(ar, s, version);
     if (version >= 3) {
@@ -686,6 +731,10 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
                       s.header.title_id, now.title_id, s.header.region_base, now.region_base,
                       s.build_id, now.build_id);
             return Result::LayoutMismatch;
+        }
+        if (const std::string windows = CheckWindows(s); !windows.empty()) {
+            LOG_ERROR(Core, "Save state: NVNH {}", windows);
+            return Result::Corrupt;
         }
         if (const std::string slots = CheckSlots(s, now); !slots.empty()) {
             LOG_ERROR(Core, "Save state: NVNH {}", slots);
@@ -725,13 +774,24 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
         return Result::Success;
     }
 
-    ApplyRuntime(runtime, *recorder, s);
-    const RecorderSaveState now = recorder->CaptureSaveState();
-    const std::string summary = recorder->ApplySaveState(s.recorder);
-    Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
-    Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
+    std::string error;
+    RecorderSaveState now;
+    std::string summary;
+    {
+        const auto heartbeat_pause = runtime.PauseHeartbeatForSaveState();
+        ApplyRuntime(runtime, *recorder, s);
+        now = recorder->CaptureSaveState();
+        summary = recorder->ApplySaveState(s.recorder, error);
+        Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
+        Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
+        RestoreHdrRequest(system, runtime, s);
+    }
     LOG_INFO(Core, "Save state: NVNH restored {} windows; recorder: {}", s.windows.size(),
              summary);
+    if (!error.empty()) {
+        LOG_ERROR(Core, "Save state: NVNH {}", error);
+        return Result::Corrupt;
+    }
     if (now.list_fingerprint != s.recorder.list_fingerprint) {
         LOG_WARNING(Core,
                     "Save state: NVNH the recorded command lists changed since the save ({} -> {} "

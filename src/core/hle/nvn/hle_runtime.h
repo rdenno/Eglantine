@@ -137,6 +137,7 @@ public:
         return EnsureRecorder(system);
     }
     void RunWithCallForSaveState(Core::System& system, const std::function<void(Call&)>& fn);
+    [[nodiscard]] std::unique_lock<std::mutex> PauseHeartbeatForSaveState();
 
     void NotifyHostWrite(u64 address, u64 size) {
         if (!created.load(std::memory_order_acquire) || stopped.load(std::memory_order_acquire)) {
@@ -161,6 +162,7 @@ private:
     std::unique_ptr<VideoCommon::Nvn::Recorder> recorder;
     Kernel::KernelCore* kernel{};
     WaitHook wait_hook;
+    std::mutex heartbeat_mutex;
     std::jthread heartbeat;
     void HeartbeatLoop(std::stop_token token);
     std::atomic<u64> synth_list_cap_mib{0};

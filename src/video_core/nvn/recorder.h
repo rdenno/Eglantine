@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "common/common_types.h"
@@ -283,7 +284,10 @@ struct RecorderListStats {
     u64 chunks{};
 };
 
-[[nodiscard]] std::string CheckFreshRecorderSaveState(const RecorderSaveState& saved);
+[[nodiscard]] std::string CheckFreshRecorderSaveState(const RecorderSaveState& saved,
+                                                      u64 binding_queues = 0);
+[[nodiscard]] bool CheckFreshListChunk(std::span<const u8> raw,
+                                       std::unordered_set<u64>& seen_handles, std::string& error);
 
 struct ShaderStageInput {
     u64 data_address;
@@ -332,7 +336,7 @@ public:
     bool WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason);
     [[nodiscard]] RecorderSaveState CaptureSaveState();
     [[nodiscard]] std::string CheckSaveState(const RecorderSaveState& saved);
-    std::string ApplySaveState(const RecorderSaveState& saved);
+    std::string ApplySaveState(const RecorderSaveState& saved, std::string& error);
     RecorderListStats CaptureListsForSaveState(
         u64 chunk_bytes, const std::function<bool(std::span<const u8>)>& emit);
     std::string ApplyFreshSaveState(
