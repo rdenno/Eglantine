@@ -254,6 +254,80 @@ public:
         return object;
     }
 
+    [[nodiscard]] std::vector<u32> Generations() {
+        std::lock_guard lock{mutex};
+        std::vector<u32> out(next_index, 1);
+        for (u32 index = 0; index < next_index; ++index) {
+            if (const Chunk* chunk = chunks[index / CHUNK_SLOTS].load(std::memory_order_acquire)) {
+                out[index] = chunk->slots[index % CHUNK_SLOTS].generation.load();
+            }
+        }
+        return out;
+    }
+
+    bool RestoreSlots(std::span<const u32> generations, std::span<const u64> live) {
+        std::lock_guard lock{mutex};
+        if (next_index != 0 || generations.size() > size_t{MAX_CHUNKS} * CHUNK_SLOTS) {
+            return false;
+        }
+        std::vector<bool> used(generations.size(), false);
+        for (const u64 serial : live) {
+            const u32 index = static_cast<u32>(serial);
+            if (SerialKind(serial) != kind || index >= generations.size()) {
+                return false;
+            }
+            used[index] = true;
+        }
+        for (u32 index = 0; index < generations.size(); ++index) {
+            Chunk* chunk = chunks[index / CHUNK_SLOTS].load();
+            if (!chunk) {
+                chunk = new Chunk;
+                chunks[index / CHUNK_SLOTS].store(chunk, std::memory_order_release);
+            }
+            const u32 generation = generations[index] & 0xFFFFFF;
+            chunk->slots[index % CHUNK_SLOTS].generation.store(generation != 0 ? generation : 1,
+                                                               std::memory_order_release);
+        }
+        next_index = static_cast<u32>(generations.size());
+        free_slots.clear();
+        for (u32 index = next_index; index-- > 0;) {
+            if (!used[index]) {
+                free_slots.push_back(index);
+            }
+        }
+        return true;
+    }
+
+    T* Place(u64 serial) {
+        std::lock_guard lock{mutex};
+        const u32 index = static_cast<u32>(serial);
+        const u32 chunk_index = index / CHUNK_SLOTS;
+        const u32 generation = static_cast<u32>(serial >> 32) & 0xFFFFFF;
+        if (SerialKind(serial) != kind || chunk_index >= MAX_CHUNKS || generation == 0) {
+            return nullptr;
+        }
+        Chunk* chunk = chunks[chunk_index].load();
+        if (!chunk) {
+            chunk = new Chunk;
+            chunks[chunk_index].store(chunk, std::memory_order_release);
+        }
+        Slot& slot = chunk->slots[index % CHUNK_SLOTS];
+        if (slot.object.load() != nullptr) {
+            return nullptr;
+        }
+        while (next_index <= index) {
+            if (next_index != index) {
+                free_slots.push_back(next_index);
+            }
+            ++next_index;
+        }
+        T* object = new T;
+        object->serial = serial;
+        slot.generation.store(generation, std::memory_order_release);
+        slot.object.store(object, std::memory_order_release);
+        return object;
+    }
+
     [[nodiscard]] u64 SlotSerial(u32 index) const {
         const u32 chunk_index = index / CHUNK_SLOTS;
         if (chunk_index >= MAX_CHUNKS) {
@@ -341,6 +415,7 @@ struct ProgramObject : SinkObject {
     u32 code_size[PROGRAM_STAGES]{};
     u32 pending_mask = 0;
     u64 control_address[PROGRAM_STAGES]{};
+    std::array<std::vector<u8>, PROGRAM_STAGES> kept_control;
 };
 
 constexpr u64 SYNC_SIGNALED_WITHOUT_FENCE = ~u64{0};
@@ -473,6 +548,7 @@ public:
         return removed;
     }
     [[nodiscard]] IdSnapshot Snapshot();
+    void RestoreRanges(std::vector<std::pair<u32, u32>> pools);
     [[nodiscard]] std::vector<u64> Entries() {
         std::lock_guard lock{mutex};
         size_t size = entries.size();
