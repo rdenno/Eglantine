@@ -6400,7 +6400,7 @@ void Recorder::WaitSync(const VC::WaitSyncPayload& p) {
         Failed("WaitSync", fmt::format("sync {:#x} was never fenced", p.sync_serial));
         return;
     }
-    if (it->second.queue == queue_index) {
+    if (it->second.semaphore == VK_NULL_HANDLE || it->second.queue == queue_index) {
         return;
     }
     if (draw.HasShadows()) {

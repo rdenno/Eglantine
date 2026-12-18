@@ -543,6 +543,35 @@ void RestoreHdrRequest(Core::System& system, Runtime& runtime, const Snapshot& s
     }
 }
 
+Result ValidateListChunks(const Snapshot& s, u64& raw, u64& compressed) {
+    raw = 0;
+    compressed = 0;
+    std::unordered_set<u64> seen_lists;
+    std::string list_error;
+    for (const Snapshot::ListChunk& chunk : s.list_chunks) {
+        const auto decompressed = Common::Compression::TryDecompressDataZSTD(
+            chunk.compressed, static_cast<size_t>(chunk.raw_size));
+        if (!decompressed || decompressed->size() != chunk.raw_size) {
+            LOG_ERROR(Core,
+                      "Save state: NVNH recorded-list chunk is corrupt (expected {} bytes)",
+                      chunk.raw_size);
+            return Result::Corrupt;
+        }
+        if (!VideoCommon::Nvn::CheckFreshListChunk(*decompressed, seen_lists, list_error)) {
+            LOG_ERROR(Core, "Save state: NVNH recorded command lists: {}", list_error);
+            return Result::Corrupt;
+        }
+        raw += chunk.raw_size;
+        compressed += chunk.compressed.size();
+    }
+    if (static_cast<u64>(seen_lists.size()) != s.recorder.lists) {
+        LOG_ERROR(Core, "Save state: NVNH recorded command lists: expected {}, found {}",
+                  s.recorder.lists, seen_lists.size());
+        return Result::Corrupt;
+    }
+    return Result::Success;
+}
+
 Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const LoadContext& ctx) {
     Bridge& bridge = Bridge::Instance();
     Runtime& runtime = Runtime::Instance();
@@ -612,28 +641,8 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
         }
         u64 raw = 0;
         u64 compressed = 0;
-        std::unordered_set<u64> seen_lists;
-        std::string list_error;
-        for (const Snapshot::ListChunk& chunk : s.list_chunks) {
-            const auto decompressed = Common::Compression::TryDecompressDataZSTD(
-                chunk.compressed, static_cast<size_t>(chunk.raw_size));
-            if (!decompressed || decompressed->size() != chunk.raw_size) {
-                LOG_ERROR(Core,
-                          "Save state: NVNH recorded-list chunk is corrupt (expected {} bytes)",
-                          chunk.raw_size);
-                return Result::Corrupt;
-            }
-            if (!VideoCommon::Nvn::CheckFreshListChunk(*decompressed, seen_lists, list_error)) {
-                LOG_ERROR(Core, "Save state: NVNH recorded command lists: {}", list_error);
-                return Result::Corrupt;
-            }
-            raw += chunk.raw_size;
-            compressed += chunk.compressed.size();
-        }
-        if (static_cast<u64>(seen_lists.size()) != s.recorder.lists) {
-            LOG_ERROR(Core, "Save state: NVNH recorded command lists: expected {}, found {}",
-                      s.recorder.lists, seen_lists.size());
-            return Result::Corrupt;
+        if (const Result lists = ValidateListChunks(s, raw, compressed); lists != Result::Success) {
+            return lists;
         }
         LOG_INFO(Core,
                  "Save state: NVNH fresh-boot load: {} thunk slots, {} recorder objects, {} "
@@ -904,6 +913,14 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
             LOG_ERROR(Core, "Save state: NVNH {}", bindings);
             return Result::Corrupt;
         }
+        if (version >= 3) {
+            u64 raw = 0;
+            u64 compressed = 0;
+            if (const Result lists = ValidateListChunks(s, raw, compressed);
+                lists != Result::Success) {
+                return lists;
+            }
+        }
         return Result::Success;
     }
 
@@ -913,8 +930,20 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
     {
         const auto heartbeat_pause = runtime.PauseHeartbeatForSaveState();
         ApplyRuntime(runtime, *recorder, s);
-        now = recorder->CaptureSaveState();
-        summary = recorder->ApplySaveState(s.recorder, error);
+        if (version >= 3) {
+            summary = recorder->ApplySaveState(
+                s.recorder, s.list_chunks.size(),
+                [&s](size_t index, std::vector<u8>& out) {
+                    const Snapshot::ListChunk& chunk = s.list_chunks[index];
+                    out.resize(static_cast<size_t>(chunk.raw_size));
+                    return Common::Compression::DecompressDataZSTD(chunk.compressed, out) ==
+                           chunk.raw_size;
+                },
+                error);
+        } else {
+            now = recorder->CaptureSaveState();
+            summary = recorder->ApplySaveState(s.recorder, error);
+        }
         Core::NvnHle::Hle::RestoreTextureBindings(s.texture_bindings);
         Core::NvnHle::Hle::RestoreEventStorage(s.event_storage);
         RestoreHdrRequest(system, runtime, s);
@@ -925,7 +954,7 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
         LOG_ERROR(Core, "Save state: NVNH {}", error);
         return Result::Corrupt;
     }
-    if (now.list_fingerprint != s.recorder.list_fingerprint) {
+    if (version < 3 && now.list_fingerprint != s.recorder.list_fingerprint) {
         LOG_WARNING(Core,
                     "Save state: NVNH the recorded command lists changed since the save ({} -> {} "
                     "lists, {} -> {} synthetic); they are kept as they are now",

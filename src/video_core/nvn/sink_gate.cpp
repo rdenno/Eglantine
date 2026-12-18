@@ -216,4 +216,11 @@ void SinkGate::NoteTextureHolders(TextureHolderReport&& report) {
     }
 }
 
+void SinkGate::RestoreCompletedSync(u64 serial) {
+    std::shared_lock lock{mutex};
+    if (target != nullptr) {
+        target->RestoreCompletedSync(serial);
+    }
+}
+
 }

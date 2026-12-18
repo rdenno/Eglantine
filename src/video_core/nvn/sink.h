@@ -293,6 +293,10 @@ public:
     virtual void NoteTextureHolders(TextureHolderReport&& report) {
         static_cast<void>(report);
     }
+
+    virtual void RestoreCompletedSync(u64 serial) {
+        static_cast<void>(serial);
+    }
 };
 
 }

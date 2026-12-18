@@ -972,6 +972,9 @@ void Context::Impl::Dispatch(Command& command) {
         void operator()(CmdTextureHolders& c) const {
             impl.NoteTextureHoldersNow(c.report);
         }
+        void operator()(CmdRestoreCompletedSync& c) const {
+            impl.syncs[c.serial] = SyncPoint{VK_NULL_HANDLE, 0, ~u32{0}};
+        }
     };
     const auto begin = std::chrono::steady_clock::now();
     std::visit(Visitor{*this}, command);
@@ -2212,6 +2215,10 @@ void Context::NoteTextureHolders(VC::TextureHolderReport&& report) {
     impl->Enqueue(CmdTextureHolders{std::move(report)}, nullptr);
 }
 
+void Context::RestoreCompletedSync(u64 serial) {
+    impl->Enqueue(CmdRestoreCompletedSync{serial}, nullptr);
+}
+
 std::string Context::DescribeMemory() const {
     const auto mib = [](u64 bytes) { return bytes >> 20; };
     std::string text;
@@ -2355,7 +2362,7 @@ std::string Context::DescribeState() const {
     static constexpr const char* names[] = {"pool",    "texture", "sampler",  "program",
                                             "destroy", "submit",  "present",  "title",
                                             "mapvirt", "cpuwrite", "texwrit", "flushtex",
-                                            "eventcpu", "holders"};
+                                            "eventcpu", "holders", "sync"};
     text += fmt::format(" pool_ms(pointer/import/buffer)={}/{}/{} pool_MB={}",
                         impl->pool_ns_pointer.load() / 1'000'000,
                         impl->pool_ns_import.load() / 1'000'000,

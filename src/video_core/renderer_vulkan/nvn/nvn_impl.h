@@ -628,10 +628,13 @@ struct CmdEventCpu {
 struct CmdTextureHolders {
     VC::TextureHolderReport report;
 };
+struct CmdRestoreCompletedSync {
+    u64 serial;
+};
 using Command = std::variant<CmdCreatePool, CmdCreateTexture, CmdCreateSampler, CmdCreateProgram,
                              CmdDestroy, CmdSubmit, CmdPresent, CmdSetTitle, CmdMapVirtual,
                              CmdCpuWrite, CmdTextureWritten, CmdFlushTexture, CmdEventCpu,
-                             CmdTextureHolders>;
+                             CmdTextureHolders, CmdRestoreCompletedSync>;
 
 struct QueueState {
     vk::Semaphore timeline;
@@ -894,8 +897,8 @@ struct Context::Impl {
     std::atomic<u64> format_list_upgrades{0};
     std::atomic<const char*> replay_stage{"starting"};
     std::atomic<u64> replay_seq{0};
-    std::array<std::atomic<u64>, 14> command_count{};
-    std::array<std::atomic<u64>, 14> command_ns{};
+    std::array<std::atomic<u64>, 15> command_count{};
+    std::array<std::atomic<u64>, 15> command_ns{};
     std::atomic<u64> pool_ns_pointer{0};
     std::atomic<u64> pool_ns_import{0};
     std::atomic<u64> pool_ns_buffer{0};

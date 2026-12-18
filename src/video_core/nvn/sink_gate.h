@@ -47,6 +47,7 @@ public:
     [[nodiscard]] std::string DescribeState() const override;
     [[nodiscard]] std::string DescribeMemory() const override;
     void NoteTextureHolders(TextureHolderReport&& report) override;
+    void RestoreCompletedSync(u64 serial) override;
 
 private:
     mutable std::shared_mutex mutex;

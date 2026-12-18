@@ -337,6 +337,9 @@ public:
     [[nodiscard]] RecorderSaveState CaptureSaveState();
     [[nodiscard]] std::string CheckSaveState(const RecorderSaveState& saved);
     std::string ApplySaveState(const RecorderSaveState& saved, std::string& error);
+    std::string ApplySaveState(
+        const RecorderSaveState& saved, size_t list_chunks,
+        const std::function<bool(size_t, std::vector<u8>&)>& read_chunk, std::string& error);
     RecorderListStats CaptureListsForSaveState(
         u64 chunk_bytes, const std::function<bool(std::span<const u8>)>& emit);
     std::string ApplyFreshSaveState(
