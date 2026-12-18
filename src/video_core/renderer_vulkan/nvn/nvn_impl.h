@@ -911,6 +911,7 @@ struct Context::Impl {
     std::mutex backing_queue_mutex;
     std::condition_variable backing_cv;
     std::deque<std::shared_ptr<Pool>> backing_queue;
+    size_t backing_active{0};
     bool backing_stop{false};
     std::thread backing_thread;
     std::atomic<u64> pools_backed_background{0};

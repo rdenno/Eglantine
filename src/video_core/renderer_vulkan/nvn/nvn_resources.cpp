@@ -568,7 +568,17 @@ void Context::Impl::BackingMain() {
             }
             pool = std::move(backing_queue.front());
             backing_queue.pop_front();
+            ++backing_active;
         }
+        struct ActiveGuard {
+            Context::Impl& impl;
+            std::shared_ptr<Pool>& pool;
+            ~ActiveGuard() {
+                pool.reset();
+                std::scoped_lock lock{impl.backing_queue_mutex};
+                --impl.backing_active;
+            }
+        } active_guard{*this, pool};
         std::unique_lock lock{backing_mutex};
         const auto skip = [&] {
             if (!pool->pending.load(std::memory_order_relaxed) ||

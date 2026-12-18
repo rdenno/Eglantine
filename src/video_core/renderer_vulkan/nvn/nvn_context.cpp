@@ -1849,35 +1849,39 @@ bool Context::WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string
         size_t flights = 0;
         size_t finish_requests = 0;
         bool stopping = false;
+        u64 enqueued = 0;
         {
             std::scoped_lock lock{impl->state_mutex};
             queued = impl->commands.size();
             flights = impl->inflight.size();
             finish_requests = impl->queue_finish_requests.size();
             stopping = impl->stopping;
+            enqueued = impl->commands_enqueued.load(std::memory_order_acquire);
         }
+        const u64 dispatched = impl->commands_dispatched.load(std::memory_order_acquire);
         size_t backing = 0;
+        size_t backing_active = 0;
         {
             std::scoped_lock lock{impl->backing_queue_mutex};
             backing = impl->backing_queue.size();
+            backing_active = impl->backing_active;
         }
-        const u64 enqueued = impl->commands_enqueued.load(std::memory_order_acquire);
-        const u64 dispatched = impl->commands_dispatched.load(std::memory_order_acquire);
         if (stopping) {
             reason = "the replay is stopping";
             return false;
         }
-        if (queued == 0 && flights == 0 && backing == 0 && dispatched >= enqueued) {
+        if (queued == 0 && flights == 0 && backing == 0 && backing_active == 0 &&
+            dispatched >= enqueued) {
             return true;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             reason = fmt::format(
                 "the replay did not get idle: {} commands queued, {} enqueued but not dispatched, "
                 "{} submissions/presents in flight (a stream may wait for an event the paused "
-                "guest would signal), {} queue-finish requests, {} pools waiting for backing "
-                "(replay stage {}, seq {}, completed {})",
+                "guest would signal), {} queue-finish requests, {} pools waiting for backing, "
+                "{} backing active (replay stage {}, seq {}, completed {})",
                 queued, enqueued - (std::min)(enqueued, dispatched), flights, finish_requests,
-                backing, impl->replay_stage.load(std::memory_order_relaxed),
+                backing, backing_active, impl->replay_stage.load(std::memory_order_relaxed),
                 impl->replay_seq.load(std::memory_order_relaxed),
                 impl->completed_seq.load(std::memory_order_acquire));
             return false;

@@ -7,6 +7,7 @@
 #include <span>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -354,6 +355,92 @@ std::string CheckSlots(const Snapshot& s, const Bridge::SaveStateView& now) {
     return {};
 }
 
+std::string CheckTextureBindings(const Snapshot& s, u32 version) {
+    std::unordered_set<u64> seen;
+    seen.reserve(s.texture_bindings.size());
+    for (const auto& entry : s.texture_bindings) {
+        if (!seen.insert(entry.serial).second) {
+            return fmt::format("texture binding for serial {:#x} is duplicated", entry.serial);
+        }
+    }
+    if (version < 2) {
+        return {};
+    }
+    std::unordered_map<u64, u32> object_finalized;
+    object_finalized.reserve(s.recorder.objects.size());
+    for (const auto& object : s.recorder.objects) {
+        if (!object_finalized.emplace(object.serial, object.finalized).second) {
+            return fmt::format("object serial {:#x} is duplicated in the save", object.serial);
+        }
+    }
+    std::unordered_map<u64, const VideoCommon::Nvn::TextureDesc*> textures;
+    textures.reserve(s.recorder.textures.size());
+    for (const auto& texture : s.recorder.textures) {
+        if (!textures.emplace(texture.serial, &texture).second) {
+            return fmt::format("texture record for serial {:#x} is duplicated", texture.serial);
+        }
+    }
+    std::unordered_map<u64, const RecorderSaveState::Pool*> pools;
+    pools.reserve(s.recorder.memory_pools.size());
+    for (const auto& pool : s.recorder.memory_pools) {
+        if (!pools.emplace(pool.serial, &pool).second) {
+            return fmt::format("memory pool record for serial {:#x} is duplicated", pool.serial);
+        }
+    }
+    std::unordered_map<u64, const Core::NvnHle::Hle::PoolTableEntry*> pool_table;
+    pool_table.reserve(s.pool_table.size());
+    for (const auto& pool : s.pool_table) {
+        if (!pool_table.emplace(pool.serial, &pool).second) {
+            return fmt::format("memory pool table entry for serial {:#x} is duplicated",
+                               pool.serial);
+        }
+    }
+    for (const auto& entry : s.texture_bindings) {
+        const auto obj_it = object_finalized.find(entry.serial);
+        if (obj_it == object_finalized.end() || obj_it->second != 0) {
+            return fmt::format("texture binding names serial {:#x} which is not live in the save",
+                               entry.serial);
+        }
+        const auto tex_it = textures.find(entry.serial);
+        if (tex_it == textures.end()) {
+            return fmt::format("texture binding names serial {:#x} without a saved texture record",
+                               entry.serial);
+        }
+        const VideoCommon::Nvn::TextureDesc& tex = *tex_it->second;
+        if (tex.view_of != 0) {
+            return fmt::format("texture binding names view texture {:#x}", entry.serial);
+        }
+        const auto pool_it = pools.find(tex.pool_serial);
+        if (pool_it == pools.end()) {
+            return fmt::format("texture binding for serial {:#x} names missing memory pool {:#x}",
+                               entry.serial, tex.pool_serial);
+        }
+        const RecorderSaveState::Pool& pool = *pool_it->second;
+        const auto table_it = pool_table.find(tex.pool_serial);
+        if (table_it == pool_table.end()) {
+            return fmt::format(
+                "texture binding for serial {:#x} names pool {:#x} missing from the pool table",
+                entry.serial, tex.pool_serial);
+        }
+        const Core::NvnHle::Hle::PoolTableEntry& table = *table_it->second;
+        if (table.va != entry.pool_va) {
+            return fmt::format("texture binding for serial {:#x} has pool {:#x}, expected {:#x}",
+                               entry.serial, entry.pool_va, table.va);
+        }
+        if (table.address != pool.address || table.size != pool.size ||
+            table.flags != pool.flags) {
+            return fmt::format(
+                "memory pool table entry for serial {:#x} disagrees with the saved pool record",
+                tex.pool_serial);
+        }
+        if (entry.address != pool.address + tex.pool_offset) {
+            return fmt::format("texture binding for serial {:#x} has address {:#x}, expected {:#x}",
+                               entry.serial, entry.address, pool.address + tex.pool_offset);
+        }
+    }
+    return {};
+}
+
 template <typename Entry, typename Equal>
 std::string CheckTable(const char* what, const std::vector<Entry>& saved,
                        const std::vector<Entry>& now, Equal&& equal) {
@@ -518,6 +605,10 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
                       "same-boot load of it still works)",
                       refused);
             return Result::Unsupported;
+        }
+        if (const std::string bindings = CheckTextureBindings(s, version); !bindings.empty()) {
+            LOG_ERROR(Core, "Save state: NVNH {}", bindings);
+            return Result::Corrupt;
         }
         u64 raw = 0;
         u64 compressed = 0;
@@ -808,6 +899,10 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
         if (!table.empty()) {
             LOG_ERROR(Core, "Save state: NVNH {}", table);
             return Result::Unsupported;
+        }
+        if (const std::string bindings = CheckTextureBindings(s, version); !bindings.empty()) {
+            LOG_ERROR(Core, "Save state: NVNH {}", bindings);
+            return Result::Corrupt;
         }
         return Result::Success;
     }
