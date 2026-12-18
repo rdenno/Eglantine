@@ -2585,6 +2585,9 @@ template <typename T>
                                    offset, record_words, active_end);
             }
             const Op op = RecordOp(&header);
+            const bool needs_expand =
+                op == Op::CallList ||
+                ((header.flags & RECORD_FLAG_DEFERRED) != 0 && IsDeferrableOp(op));
             if (op == Op::CallList) {
                 if (header.size < sizeof(RecordHeader) + sizeof(CallListPayload)) {
                     return fmt::format("{} CallList at word {} has truncated payload ({} bytes)",
@@ -2596,14 +2599,23 @@ template <typename T>
                     return err;
                 }
             }
+            bool in_expand = false;
             if (expand_i < expand_count) {
                 const u64 next_expand = ReadUnaligned<u64>(expand_bytes, expand_i * sizeof(u64));
                 if (next_expand == offset) {
+                    in_expand = true;
                     ++expand_i;
                 } else if (next_expand < offset) {
                     return fmt::format("{} expand offset {} is out of order or misaligned at word {}",
                                        label, next_expand, offset);
                 }
+            }
+            if (needs_expand && !in_expand) {
+                return fmt::format("{} record at word {} is missing from expand index", label,
+                                   offset);
+            }
+            if (!needs_expand && in_expand) {
+                return fmt::format("{} expand offset {} does not need expansion", label, offset);
             }
             if (uniform_i < uniform_count) {
                 const u64 next_uniform =
@@ -3317,6 +3329,16 @@ std::string Recorder::ApplySaveState(const RecorderSaveState& saved, std::string
             }
         }
         const auto orphan = [&plan](u64 serial) { return !plan.saved.contains(serial); };
+        im.texture_pools.ForEachLive([&](DescriptorPoolObject& o) {
+            if (orphan(o.serial)) {
+                drop.push_back(o.serial);
+            }
+        });
+        im.sampler_pools.ForEachLive([&](DescriptorPoolObject& o) {
+            if (orphan(o.serial)) {
+                drop.push_back(o.serial);
+            }
+        });
         im.textures.ForEachLive([&](TextureObject& o) {
             if (orphan(o.serial) && o.desc.view_of == 0 && !plan.window_textures.contains(o.serial)) {
                 drop.push_back(o.serial);
@@ -3436,6 +3458,16 @@ std::string Recorder::ApplySaveState(const RecorderSaveState& saved, std::string
                     im.RemoveBufferSpan(buffer->gpu_begin, buffer->gpu_end, serial);
                 }
                 break;
+            case ObjectKind::TexturePool:
+                if (const DescriptorPoolObject* pool = im.texture_pools.Get(serial)) {
+                    static_cast<void>(im.ReleasePoolRefs(im.texture_table.Release(pool->base)));
+                }
+                break;
+            case ObjectKind::SamplerPool:
+                if (const DescriptorPoolObject* pool = im.sampler_pools.Get(serial)) {
+                    static_cast<void>(im.ReleasePoolRefs(im.sampler_table.Release(pool->base)));
+                }
+                break;
             case ObjectKind::CommandBuffer:
                 if (CommandBufferObject* cb = im.command_buffers.Get(serial)) {
                     im.ReleaseRefs(cb->refs);
@@ -3462,13 +3494,6 @@ std::string Recorder::ApplySaveState(const RecorderSaveState& saved, std::string
     std::array<u64, KIND_COUNT> recreated_by_kind{};
     u64 recreate_failed = 0;
     u64 programs_unreadable = 0;
-    std::vector<u64> finalize_again;
-    std::unordered_map<u64, u32> saved_finalized;
-    for (const RecorderSaveState::Object& object : saved.objects) {
-        if (object.finalized != 0) {
-            saved_finalized.emplace(object.serial, object.finalized);
-        }
-    }
     for (const u64 serial : plan.gone) {
         bool ok = false;
         switch (SerialKind(serial)) {
@@ -3559,9 +3584,6 @@ std::string Recorder::ApplySaveState(const RecorderSaveState& saved, std::string
             continue;
         }
         ++recreated_by_kind[KindIndex(serial)];
-        if (saved_finalized.contains(serial)) {
-            finalize_again.push_back(serial);
-        }
     }
     if (recreate_failed != 0) {
         error = fmt::format("could not recreate {} recorder objects", recreate_failed);
@@ -3644,8 +3666,10 @@ std::string Recorder::ApplySaveState(const RecorderSaveState& saved, std::string
             pool_bytes += pool.size;
         }
     }
-    for (const u64 serial : finalize_again) {
-        im.MarkFinalized(serial);
+    for (const RecorderSaveState::Object& object : saved.objects) {
+        if (object.finalized != 0) {
+            im.MarkFinalized(object.serial);
+        }
     }
     im.RunRetire();
     FlushDestroys();

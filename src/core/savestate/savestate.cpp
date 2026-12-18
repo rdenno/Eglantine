@@ -154,7 +154,7 @@ Result RunLoadPass(Core::System& system, std::span<const u8> body, const LoadCon
             LOG_ERROR(Core, "Save state: missing section {}", BuiltinSubsystems[i].name);
             return Result::MissingSection;
         }
-        if (BuiltinSubsystems[i].load_missing != nullptr) {
+        if (!framing_only && BuiltinSubsystems[i].load_missing != nullptr) {
             if (const Result result = BuiltinSubsystems[i].load_missing(system, ctx);
                 result != Result::Success) {
                 return result;
@@ -210,6 +210,11 @@ Result WaitForNvnCallsToReturn(Core::System& system) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1 + attempt % 4));
         void(system.Pause());
     }
+    busy = NvnState::BusyReason();
+    if (busy.empty()) {
+        LOG_INFO(Core, "Save state: no NVN call in progress after {} short runs", MaxTries);
+        return Result::Success;
+    }
     LOG_ERROR(Core, "Save state: still after {} tries: {}", MaxTries, busy);
     return Result::Unsupported;
 }
@@ -251,6 +256,16 @@ Result LoadFromBufferImpl(Core::System& system, std::span<const u8> file, bool f
         return check == Common::SaveState::FileCheck::BuildMismatch ? Result::BuildMismatch
                                                                     : Result::BadFile;
     }
+    Result framed = Result::Success;
+    if (!RunPreApply(pre_apply_error, [&] {
+            framed = RunLoadPass(system, body, LoadContext{LoadPhase::Validate, fresh_boot}, true);
+        })) {
+        LOG_ERROR(Core, "Save state: failed to inspect state before applying: {}", pre_apply_error);
+        return Result::IoError;
+    }
+    if (framed != Result::Success) {
+        return framed;
+    }
     if (!fresh_boot && NvnState::HleRunning()) {
         if (const Result quiet = WaitForNvnCallsToReturn(system); quiet != Result::Success) {
             return quiet;
@@ -264,16 +279,6 @@ Result LoadFromBufferImpl(Core::System& system, std::span<const u8> file, bool f
         CpuState::ClearSavedThreadContexts();
     };
 
-    Result framed = Result::Success;
-    if (!RunPreApply(pre_apply_error, [&] {
-            framed = RunLoadPass(system, body, LoadContext{LoadPhase::Validate, fresh_boot}, true);
-        })) {
-        LOG_ERROR(Core, "Save state: failed to inspect state before applying: {}", pre_apply_error);
-        return Result::IoError;
-    }
-    if (framed != Result::Success) {
-        return framed;
-    }
     if (!fresh_boot) {
         Result drained = Result::Success;
         if (!RunPreApply(pre_apply_error,

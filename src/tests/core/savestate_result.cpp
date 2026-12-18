@@ -68,9 +68,9 @@ TEST_CASE("SaveState result strings", "[core][savestate]") {
 TEST_CASE("SaveState subsystem registry", "[core][savestate]") {
     using Common::SaveState::MakeTag;
     const auto subsystems = Subsystems();
-    const std::array expected{MakeTag("PMAP"), MakeTag("DRVG"), MakeTag("SVCI"),
-                              MakeTag("PMEM"), MakeTag("SVST"), MakeTag("GPUS"),
-                              MakeTag("CTIM"), MakeTag("CPUS"), MakeTag("KRNL")};
+    const std::array expected{MakeTag("PMAP"), MakeTag("DRVG"), MakeTag("SVCI"), MakeTag("PMEM"),
+                              MakeTag("SVST"), MakeTag("GPUS"), MakeTag("NVNH"), MakeTag("CTIM"),
+                              MakeTag("CPUS"), MakeTag("KRNL")};
     REQUIRE(subsystems.size() == expected.size());
     for (size_t i = 0; i < subsystems.size(); ++i) {
         const Subsystem& subsystem = subsystems[i];
@@ -81,7 +81,8 @@ TEST_CASE("SaveState subsystem registry", "[core][savestate]") {
         CHECK(subsystem.min_version <= subsystem.version);
         CHECK(subsystem.save != nullptr);
         CHECK(subsystem.load != nullptr);
-        CHECK(subsystem.optional_on_load == (subsystem.tag == MakeTag("SVCI")));
+        CHECK(subsystem.optional_on_load ==
+              (subsystem.tag == MakeTag("SVCI") || subsystem.tag == MakeTag("NVNH")));
     }
 }
 

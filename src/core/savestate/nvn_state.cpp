@@ -378,6 +378,12 @@ u64 CountCpuNoAccessPools(const RecorderSaveState& r) {
     }));
 }
 
+u64 CountVirtualPools(const RecorderSaveState& r) {
+    return static_cast<u64>(std::ranges::count_if(r.memory_pools, [](const auto& pool) {
+        return (pool.flags & VirtualPoolFlag) != 0;
+    }));
+}
+
 u64 CountRecording(const RecorderSaveState& r, u64& words) {
     u64 recording = 0;
     words = 0;
@@ -421,7 +427,14 @@ void ApplyRuntime(Runtime& runtime, VideoCommon::Nvn::Recorder& recorder, const 
             std::copy(std::begin(saved.crop), std::end(saved.crop), std::begin(w.crop));
             w.first_width = saved.first_width;
             w.first_height = saved.first_height;
-            w.displayed_slot = -1;
+            if (saved.displayed_slot >= 0 &&
+                saved.displayed_slot < static_cast<s32>(saved.active_count) &&
+                saved.displayed_slot < static_cast<s32>(std::size(w.avail_ns))) {
+                w.displayed_slot = saved.displayed_slot;
+                w.avail_ns[saved.displayed_slot] = ~u64{0};
+            } else {
+                w.displayed_slot = -1;
+            }
         }
     }
 }
@@ -525,6 +538,11 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
             }
             raw += chunk.raw_size;
             compressed += chunk.compressed.size();
+        }
+        if (static_cast<u64>(seen_lists.size()) != s.recorder.lists) {
+            LOG_ERROR(Core, "Save state: NVNH recorded command lists: expected {}, found {}",
+                      s.recorder.lists, seen_lists.size());
+            return Result::Corrupt;
         }
         LOG_INFO(Core,
                  "Save state: NVNH fresh-boot load: {} thunk slots, {} recorder objects, {} "
@@ -668,6 +686,16 @@ Result Save(Core::System& system, Archive& ar) {
                   s.recorder.next_seq, s.recorder.completed_seq);
         return Result::Unsupported;
     }
+    const u64 virtual_pools = CountVirtualPools(s.recorder);
+    const u64 virtual_table_pools = static_cast<u64>(std::ranges::count_if(
+        s.pool_table, [](const auto& pool) { return (pool.flags & VirtualPoolFlag) != 0; }));
+    if (virtual_pools != 0 || virtual_table_pools != 0) {
+        LOG_ERROR(Core,
+                  "Save state: NVNH {} virtual memory pools are not supported (their MapVirtual "
+                  "mappings are not saved)",
+                  std::max(virtual_pools, virtual_table_pools));
+        return Result::Unsupported;
+    }
     s.dlss_next_network_handle = Core::NvnHle::Hle::NextDlssNetworkHandle();
     Serialize(ar, s, Version);
     if (const Result lists = WriteLists(ar, *recorder); lists != Result::Success) {
@@ -761,8 +789,18 @@ Result Load(Core::System& system, Archive& ar, u32 version, const LoadContext& c
             LOG_ERROR(Core, "Save state: NVNH {}", objects);
             return Result::Unsupported;
         }
+        const auto live_pool_table = Core::NvnHle::Hle::SnapshotPoolTable();
+        const auto is_virtual = [](const auto& pool) {
+            return (pool.flags & VirtualPoolFlag) != 0;
+        };
+        if (CountVirtualPools(s.recorder) != 0 || std::ranges::any_of(s.pool_table, is_virtual) ||
+            std::ranges::any_of(live_pool_table, is_virtual)) {
+            LOG_ERROR(Core, "Save state: NVNH virtual memory pools are not supported (their "
+                            "MapVirtual mappings are not saved)");
+            return Result::Unsupported;
+        }
         const std::string table = CheckTable(
-            "the memory pool table", s.pool_table, Core::NvnHle::Hle::SnapshotPoolTable(),
+            "the memory pool table", s.pool_table, live_pool_table,
             [](const auto& a, const auto& b) {
                 return a.va == b.va && a.address == b.address && a.size == b.size &&
                        a.flags == b.flags;
