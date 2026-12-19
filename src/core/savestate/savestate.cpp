@@ -154,7 +154,8 @@ Result RunLoadPass(Core::System& system, std::span<const u8> body, const LoadCon
             LOG_ERROR(Core, "Save state: missing section {}", BuiltinSubsystems[i].name);
             return Result::MissingSection;
         }
-        if (!framing_only && BuiltinSubsystems[i].load_missing != nullptr) {
+        const bool preflight_missing = BuiltinSubsystems[i].tag == NvnState::Tag;
+        if ((!framing_only || preflight_missing) && BuiltinSubsystems[i].load_missing != nullptr) {
             if (const Result result = BuiltinSubsystems[i].load_missing(system, ctx);
                 result != Result::Success) {
                 return result;
