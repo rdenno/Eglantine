@@ -294,7 +294,16 @@ public:
         static_cast<void>(report);
     }
 
+    [[nodiscard]] virtual bool SupportsTextureFormat(s32 format) const {
+        static_cast<void>(format);
+        return true;
+    }
+
     virtual void RestoreCompletedSync(u64 serial) {
+        static_cast<void>(serial);
+    }
+
+    virtual void ClearSync(u64 serial) {
         static_cast<void>(serial);
     }
 };

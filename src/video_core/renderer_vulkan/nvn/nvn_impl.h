@@ -630,6 +630,7 @@ struct CmdTextureHolders {
 };
 struct CmdRestoreCompletedSync {
     u64 serial;
+    bool clear{};
 };
 using Command = std::variant<CmdCreatePool, CmdCreateTexture, CmdCreateSampler, CmdCreateProgram,
                              CmdDestroy, CmdSubmit, CmdPresent, CmdSetTitle, CmdMapVirtual,

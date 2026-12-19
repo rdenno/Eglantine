@@ -2773,6 +2773,15 @@ void RestoreProgramStages(Recorder::Impl& im, ProgramObject& program,
                           bool& from_guest) {
     program.desc.serial = record.serial;
     program.desc.stage_mask = record.stage_mask;
+    program.pending_mask = 0;
+    for (u32 stage = 0; stage < PROGRAM_STAGES; ++stage) {
+        program.control_address[stage] = 0;
+        program.code_address[stage] = 0;
+        program.code_size[stage] = 0;
+        program.kept_control[stage].clear();
+        program.desc.control[stage].clear();
+        program.desc.code[stage].clear();
+    }
     const auto kept = controls.find(record.serial);
     readable = true;
     from_guest = false;
@@ -2860,6 +2869,9 @@ struct RestorePlan {
     std::vector<u64> gone;
     std::unordered_map<u64, size_t> texture_records;
     std::unordered_map<u64, size_t> sampler_records;
+    std::unordered_map<u64, size_t> texture_pool_records;
+    std::unordered_map<u64, size_t> sampler_pool_records;
+    std::unordered_map<u64, size_t> descriptor_pool_memory;
     std::unordered_map<u64, size_t> buffer_records;
     std::unordered_map<u64, size_t> program_records;
     std::unordered_map<u64, size_t> event_records;
@@ -2899,6 +2911,15 @@ RestorePlan BuildRestorePlan(Recorder::Impl& im, const RecorderSaveState& saved)
     }
     for (size_t i = 0; i < saved.samplers.size(); ++i) {
         plan.sampler_records.emplace(saved.samplers[i].desc.serial, i);
+    }
+    for (size_t i = 0; i < saved.texture_pools.size(); ++i) {
+        plan.texture_pool_records.emplace(saved.texture_pools[i].serial, i);
+    }
+    for (size_t i = 0; i < saved.sampler_pools.size(); ++i) {
+        plan.sampler_pool_records.emplace(saved.sampler_pools[i].serial, i);
+    }
+    for (size_t i = 0; i < saved.descriptor_pool_memory.size(); ++i) {
+        plan.descriptor_pool_memory.emplace(saved.descriptor_pool_memory[i].serial, i);
     }
     for (size_t i = 0; i < saved.buffers.size(); ++i) {
         plan.buffer_records.emplace(saved.buffers[i].serial, i);
@@ -2942,6 +2963,32 @@ RestorePlan BuildRestorePlan(Recorder::Impl& im, const RecorderSaveState& saved)
             const SinkObject* state = im.StateOf(serial);
             if (state != nullptr && state->finalized && object.finalized == 0) {
                 ++plan.finalized_since;
+            }
+            if (SerialKind(serial) == ObjectKind::Program) {
+                const auto pit = plan.program_records.find(serial);
+                if (pit != plan.program_records.end()) {
+                    const RecorderSaveState::Program& program = saved.programs[pit->second];
+                    if (program.created == 0) {
+                        const auto kit = kept_controls.find(serial);
+                        const u32 kept_mask = kit != kept_controls.end() ? kit->second : 0;
+                        for (u32 stage = 0; stage < PROGRAM_STAGES; ++stage) {
+                            if (program.code_size[stage] >= (1U << 24)) {
+                                NoteProblem(plan, serial,
+                                            "is a pending program with an invalid shader code "
+                                            "size");
+                                break;
+                            }
+                            if ((program.stage_mask & (1U << stage)) != 0 &&
+                                program.control_address[stage] == 0 &&
+                                (kept_mask & (1U << stage)) == 0) {
+                                NoteProblem(plan, serial,
+                                            "is a pending program without its control section "
+                                            "addresses");
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -3025,6 +3072,39 @@ RestorePlan BuildRestorePlan(Recorder::Impl& im, const RecorderSaveState& saved)
                 NoteProblem(plan, serial, "is a gone event the save has no record of");
             }
             break;
+        case ObjectKind::TexturePool:
+        case ObjectKind::SamplerPool: {
+            const bool is_texture = SerialKind(serial) == ObjectKind::TexturePool;
+            const auto& pool_records =
+                is_texture ? plan.texture_pool_records : plan.sampler_pool_records;
+            const auto& pool_list = is_texture ? saved.texture_pools : saved.sampler_pools;
+            const auto pit = pool_records.find(serial);
+            const auto mit = plan.descriptor_pool_memory.find(serial);
+            if (pit == pool_records.end() || mit == plan.descriptor_pool_memory.end()) {
+                NoteProblem(plan, serial, "is gone and the save has no creation record for it");
+                ok = false;
+                break;
+            }
+            const RecorderSaveState::DescriptorPool& pool = pool_list[pit->second];
+            const RecorderSaveState::DescriptorPoolMemory& mem =
+                saved.descriptor_pool_memory[mit->second];
+            if (pool.count == 0 || pool.count > 0xFFFF'FF00U) {
+                NoteProblem(plan, serial, "is a gone descriptor pool with an invalid count");
+                ok = false;
+                break;
+            }
+            const u64 span = std::max<u64>(256, (u64{pool.count} + 255) & ~u64{255});
+            if (u64{pool.base} + span > u64{0xFFFF'FFFFU}) {
+                NoteProblem(plan, serial, "is a gone descriptor pool with an invalid id range");
+                ok = false;
+                break;
+            }
+            if (im.memory_pools.Get(mem.pool_serial) == nullptr) {
+                NoteProblem(plan, serial, "is gone and so is its memory pool");
+                ok = false;
+            }
+            break;
+        }
         case ObjectKind::CommandBuffer:
             ok = plan.command_buffer_records.contains(serial);
             if (!ok) {
@@ -3054,6 +3134,49 @@ RestorePlan BuildRestorePlan(Recorder::Impl& im, const RecorderSaveState& saved)
         (is_view ? views : plan.gone).push_back(serial);
     }
     plan.gone.insert(plan.gone.end(), views.begin(), views.end());
+    for (const ObjectKind kind : {ObjectKind::TexturePool, ObjectKind::SamplerPool}) {
+        if (plan.gone_by_kind[static_cast<size_t>(kind)] == 0) {
+            continue;
+        }
+        const bool is_texture = kind == ObjectKind::TexturePool;
+        const auto& pool_list = is_texture ? saved.texture_pools : saved.sampler_pools;
+        std::vector<std::pair<u64, u64>> ranges;
+        ranges.reserve(pool_list.size());
+        bool bad = false;
+        for (const auto& pool : pool_list) {
+            if (pool.count == 0 || pool.count > 0xFFFF'FF00U) {
+                NoteProblem(plan, pool.serial, "has an invalid descriptor pool count");
+                bad = true;
+                break;
+            }
+            const u64 span = std::max<u64>(256, (u64{pool.count} + 255) & ~u64{255});
+            if (u64{pool.base} + span > u64{0xFFFF'FFFFU}) {
+                NoteProblem(plan, pool.serial, "has an invalid descriptor pool id range");
+                bad = true;
+                break;
+            }
+            if (const DescriptorPoolObject* live =
+                    is_texture ? im.texture_pools.Get(pool.serial)
+                               : im.sampler_pools.Get(pool.serial);
+                live != nullptr && (live->base != pool.base || live->count != pool.count)) {
+                NoteProblem(plan, pool.serial, "disagrees with the live descriptor pool range");
+                bad = true;
+                break;
+            }
+            ranges.emplace_back(pool.base, span);
+        }
+        if (bad) {
+            continue;
+        }
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i) {
+            if (ranges[i].first < ranges[i - 1].first + ranges[i - 1].second) {
+                NoteProblem(plan, pool_list.front().serial,
+                            "overlaps another saved descriptor pool id range");
+                break;
+            }
+        }
+    }
     for (const RecorderSaveState::CommandBuffer& cb : saved.command_buffers) {
         for (const u64 ref : cb.refs) {
             if (!plan.saved.contains(ref) && FindLiveObject(im, ref) == nullptr) {
@@ -3296,6 +3419,20 @@ std::string Recorder::CheckSaveState(const RecorderSaveState& saved) {
     const RestorePlan plan = BuildRestorePlan(*impl, saved);
     const u64 refused = Sum(plan.refused_by_kind);
     if (refused == 0 && plan.refs_gone == 0) {
+        for (size_t i = 0; i < saved.texture_table.size(); ++i) {
+            const u64 serial = saved.texture_table[i];
+            if (serial != 0 &&
+                (SerialKind(serial) != ObjectKind::Texture || !plan.saved.contains(serial))) {
+                return fmt::format("texture table slot {} names missing texture {:#x}", i, serial);
+            }
+        }
+        for (size_t i = 0; i < saved.sampler_table.size(); ++i) {
+            const u64 serial = saved.sampler_table[i];
+            if (serial != 0 &&
+                (SerialKind(serial) != ObjectKind::Sampler || !plan.saved.contains(serial))) {
+                return fmt::format("sampler table slot {} names missing sampler {:#x}", i, serial);
+            }
+        }
         return {};
     }
     return fmt::format(
@@ -3533,6 +3670,34 @@ std::string ApplySaveStateImpl(
     std::array<u64, KIND_COUNT> recreated_by_kind{};
     u64 recreate_failed = 0;
     u64 programs_unreadable = 0;
+    bool restored_texture_pools = false;
+    bool restored_sampler_pools = false;
+    for (const RecorderSaveState::Program& record : saved.programs) {
+        if (record.created != 0) {
+            continue;
+        }
+        ProgramObject* program = im.programs.Get(record.serial);
+        if (program == nullptr) {
+            continue;
+        }
+        if (program->created.load()) {
+            std::lock_guard lock{im.sink_mutex};
+            im.FlushDestroysLocked();
+            im.sink.Destroy(record.serial);
+            ++im.stats.retired_objects;
+            program->created.store(false);
+        }
+        bool readable = true;
+        bool from_guest = false;
+        RestoreProgramStages(im, *program, record, controls, readable, from_guest);
+        if (!readable) {
+            ++recreate_failed;
+            ++programs_unreadable;
+            LOG_ERROR(Render_Vulkan,
+                      "[nvn] save state: program {:#x} has unreadable control sections",
+                      record.serial);
+        }
+    }
     for (const u64 serial : plan.gone) {
         bool ok = false;
         switch (SerialKind(serial)) {
@@ -3550,6 +3715,12 @@ std::string ApplySaveStateImpl(
             {
                 std::lock_guard lock{im.sink_mutex};
                 im.FlushDestroysLocked();
+                if (desc.view_of == 0 && !im.sink.SupportsTextureFormat(desc.format)) {
+                    LOG_WARNING(Render_Vulkan,
+                                "[nvn] save state: texture {:#x} format {:#x} has no host "
+                                "counterpart on this device",
+                                serial, desc.format);
+                }
                 im.sink.CreateTexture(texture->desc);
                 if (parent != nullptr) {
                     parent->views.emplace_back(desc.view, serial);
@@ -3600,13 +3771,48 @@ std::string ApplySaveStateImpl(
                           serial);
                 break;
             }
-            std::lock_guard lock{im.sink_mutex};
-            const bool built = im.EnsureProgramLocked(*program, false);
-            if (!built && record.created != 0) {
-                ++programs_unreadable;
-                LOG_ERROR(Render_Vulkan,
-                          "[nvn] save state: program {:#x} has unreadable shader code", serial);
+            if (record.created != 0) {
+                std::lock_guard lock{im.sink_mutex};
+                if (!im.EnsureProgramLocked(*program, false)) {
+                    ++programs_unreadable;
+                    LOG_ERROR(Render_Vulkan,
+                              "[nvn] save state: program {:#x} has unreadable shader code", serial);
+                    break;
+                }
+            }
+            ok = true;
+            break;
+        }
+        case ObjectKind::TexturePool:
+        case ObjectKind::SamplerPool: {
+            const bool is_texture = SerialKind(serial) == ObjectKind::TexturePool;
+            const auto& pool_records =
+                is_texture ? plan.texture_pool_records : plan.sampler_pool_records;
+            const auto& pool_list = is_texture ? saved.texture_pools : saved.sampler_pools;
+            const auto pit = pool_records.find(serial);
+            const auto mit = plan.descriptor_pool_memory.find(serial);
+            if (pit == pool_records.end() || mit == plan.descriptor_pool_memory.end()) {
                 break;
+            }
+            const RecorderSaveState::DescriptorPool& record = pool_list[pit->second];
+            const RecorderSaveState::DescriptorPoolMemory& mem =
+                saved.descriptor_pool_memory[mit->second];
+            if (im.memory_pools.Get(mem.pool_serial) == nullptr) {
+                break;
+            }
+            DescriptorPoolObject* pool = is_texture ? im.texture_pools.Restore(serial)
+                                                    : im.sampler_pools.Restore(serial);
+            if (pool == nullptr) {
+                break;
+            }
+            pool->base = record.base;
+            pool->count = record.count;
+            pool->pool_serial = mem.pool_serial;
+            pool->offset = mem.offset;
+            if (is_texture) {
+                restored_texture_pools = true;
+            } else {
+                restored_sampler_pools = true;
             }
             ok = true;
             break;
@@ -3634,6 +3840,22 @@ std::string ApplySaveStateImpl(
         }
         ++recreated_by_kind[KindIndex(serial)];
     }
+    if (restored_texture_pools) {
+        std::vector<std::pair<u32, u32>> ranges;
+        ranges.reserve(saved.texture_pools.size());
+        for (const auto& pool : saved.texture_pools) {
+            ranges.emplace_back(pool.base, pool.count);
+        }
+        im.texture_table.RestoreRanges(std::move(ranges));
+    }
+    if (restored_sampler_pools) {
+        std::vector<std::pair<u32, u32>> ranges;
+        ranges.reserve(saved.sampler_pools.size());
+        for (const auto& pool : saved.sampler_pools) {
+            ranges.emplace_back(pool.base, pool.count);
+        }
+        im.sampler_table.RestoreRanges(std::move(ranges));
+    }
     if (recreate_failed != 0) {
         error = fmt::format("could not recreate {} recorder objects", recreate_failed);
         if (programs_unreadable != 0) {
@@ -3646,8 +3868,10 @@ std::string ApplySaveStateImpl(
         for (const RecorderSaveState::Sync& sync : saved.syncs) {
             if (SyncObject* object = im.syncs.Get(sync.serial)) {
                 object->fence_seq.store(sync.fence_seq);
-                if (sync.fence_seq != 0 && sync.fence_seq != SYNC_SIGNALED_WITHOUT_FENCE &&
-                    sync.fence_seq <= saved.completed_seq) {
+                if (sync.fence_seq == 0) {
+                    im.sink.ClearSync(sync.serial);
+                } else if (sync.fence_seq != SYNC_SIGNALED_WITHOUT_FENCE &&
+                           sync.fence_seq <= saved.completed_seq) {
                     im.sink.RestoreCompletedSync(sync.serial);
                 }
             }
@@ -3689,6 +3913,7 @@ std::string ApplySaveStateImpl(
     RecorderListStats restored_lists;
     if (restore_lists) {
         im.synthetic_cursor.store(saved.synthetic_cursor);
+        im.stats.presents.store(saved.presents_stat);
         std::vector<u8> chunk;
         std::string list_error;
         for (size_t i = 0; i < list_chunks; ++i) {
@@ -4226,6 +4451,16 @@ std::string CheckFreshRecorderSaveState(const RecorderSaveState& saved, u64 bind
     for (const auto& sampler : saved.samplers) {
         record(sampler.desc.serial, ObjectKind::Sampler, "samplers");
     }
+    for (const u64 serial : saved.texture_table) {
+        if (serial != 0 && !has(serial, ObjectKind::Texture)) {
+            note(serial, "is referenced by texture_table but is not in the save");
+        }
+    }
+    for (const u64 serial : saved.sampler_table) {
+        if (serial != 0 && !has(serial, ObjectKind::Sampler)) {
+            note(serial, "is referenced by sampler_table but is not in the save");
+        }
+    }
     for (const auto& buffer : saved.buffers) {
         record(buffer.serial, ObjectKind::Buffer, "buffers");
         if (!has(buffer.pool_serial, ObjectKind::MemoryPool)) {
@@ -4590,6 +4825,12 @@ std::string Recorder::ApplyFreshSaveState(
                     continue;
                 }
                 texture->desc = desc;
+                if (!views && !im.sink.SupportsTextureFormat(desc.format)) {
+                    LOG_WARNING(Render_Vulkan,
+                                "[nvn] save state: texture {:#x} format {:#x} has no host "
+                                "counterpart on this device",
+                                desc.serial, desc.format);
+                }
                 im.sink.CreateTexture(texture->desc);
                 if (views) {
                     if (TextureObject* parent = im.textures.Get(desc.view_of)) {
@@ -4631,8 +4872,7 @@ std::string Recorder::ApplyFreshSaveState(
                 continue;
             }
             programs_from_guest += from_guest ? 1 : 0;
-            const bool built = im.EnsureProgramLocked(*program, false);
-            if (!built && record.created != 0) {
+            if (record.created != 0 && !im.EnsureProgramLocked(*program, false)) {
                 ++programs_unreadable;
                 if (placed != 0) {
                     --placed;

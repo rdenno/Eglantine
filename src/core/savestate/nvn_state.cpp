@@ -34,6 +34,7 @@ using Core::NvnHle::Hle::Runtime;
 using VideoCommon::Nvn::RecorderSaveState;
 
 constexpr std::chrono::seconds DrainTimeout{5};
+constexpr std::chrono::seconds FreshDrainTimeout{60};
 
 constexpr u32 CpuNoAccessFlag = 0x1;
 constexpr u32 VirtualPoolFlag = 0x200;
@@ -213,8 +214,17 @@ void Serialize(Archive& ar, Snapshot& s, u32 version) {
 Result WriteLists(Archive& ar, VideoCommon::Nvn::Recorder& recorder) {
     const auto start = std::chrono::steady_clock::now();
     u64 compressed_bytes = 0;
+    bool too_large = false;
     const VideoCommon::Nvn::RecorderListStats stats = recorder.CaptureListsForSaveState(
         ListChunkBytes, [&](std::span<const u8> raw) {
+            if (raw.size() > MaxListChunkBytes) {
+                too_large = true;
+                LOG_ERROR(Core,
+                          "Save state: NVNH recorded-list chunk ({} bytes) exceeds the {} byte "
+                          "limit",
+                          raw.size(), MaxListChunkBytes);
+                return false;
+            }
             const std::vector<u8> compressed = Common::Compression::CompressDataZSTD(
                 raw.data(), raw.size(), ListCompressionLevel);
             if (compressed.empty()) {
@@ -233,7 +243,9 @@ Result WriteLists(Archive& ar, VideoCommon::Nvn::Recorder& recorder) {
     u8 end = 0;
     ar.Do(end);
     if (stats.chunks == ~u64{0}) {
-        LOG_ERROR(Core, "Save state: NVNH could not compress the recorded command lists");
+        if (!too_large) {
+            LOG_ERROR(Core, "Save state: NVNH could not compress the recorded command lists");
+        }
         return Result::Corrupt;
     }
     LOG_INFO(Core,
@@ -389,10 +401,15 @@ std::string CheckTextureBindings(const Snapshot& s, u32 version) {
     }
     std::unordered_map<u64, const Core::NvnHle::Hle::PoolTableEntry*> pool_table;
     pool_table.reserve(s.pool_table.size());
+    std::unordered_set<u64> pool_vas;
+    pool_vas.reserve(s.pool_table.size());
     for (const auto& pool : s.pool_table) {
         if (!pool_table.emplace(pool.serial, &pool).second) {
             return fmt::format("memory pool table entry for serial {:#x} is duplicated",
                                pool.serial);
+        }
+        if (!pool_vas.insert(pool.va).second) {
+            return fmt::format("memory pool table entry for pool {:#x} is duplicated", pool.va);
         }
     }
     for (const auto& entry : s.texture_bindings) {
@@ -436,6 +453,18 @@ std::string CheckTextureBindings(const Snapshot& s, u32 version) {
         if (entry.address != pool.address + tex.pool_offset) {
             return fmt::format("texture binding for serial {:#x} has address {:#x}, expected {:#x}",
                                entry.serial, entry.address, pool.address + tex.pool_offset);
+        }
+    }
+    for (const auto& texture : s.recorder.textures) {
+        if (texture.view_of != 0) {
+            continue;
+        }
+        const auto obj_it = object_finalized.find(texture.serial);
+        if (obj_it == object_finalized.end() || obj_it->second != 0) {
+            continue;
+        }
+        if (!seen.contains(texture.serial)) {
+            return fmt::format("live texture {:#x} is missing its texture binding", texture.serial);
         }
     }
     return {};
@@ -515,7 +544,7 @@ void ApplyRuntime(Runtime& runtime, VideoCommon::Nvn::Recorder& recorder, const 
             w.first_width = saved.first_width;
             w.first_height = saved.first_height;
             if (saved.displayed_slot >= 0 &&
-                saved.displayed_slot < static_cast<s32>(saved.active_count) &&
+                saved.displayed_slot < static_cast<s32>(saved.count) &&
                 saved.displayed_slot < static_cast<s32>(std::size(w.avail_ns))) {
                 w.displayed_slot = saved.displayed_slot;
                 w.avail_ns[saved.displayed_slot] = ~u64{0};
@@ -570,6 +599,20 @@ Result ValidateListChunks(const Snapshot& s, u64& raw, u64& compressed) {
         return Result::Corrupt;
     }
     return Result::Success;
+}
+
+u64 ReadSinkStat(const VideoCommon::Nvn::Sink* sink, const char* name) {
+    if (sink == nullptr) {
+        return 0;
+    }
+    std::vector<VideoCommon::Nvn::SinkStat> stats;
+    sink->CollectStats(stats);
+    for (const auto& stat : stats) {
+        if (stat.reason == name) {
+            return stat.count;
+        }
+    }
+    return 0;
 }
 
 Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const LoadContext& ctx) {
@@ -661,6 +704,8 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
         return Result::Unsupported;
     }
     VideoCommon::Nvn::Recorder& recorder = *LiveRecorder();
+    VideoCommon::Nvn::Sink* const sink = system.Renderer().NvnSink();
+    const u64 pools_unsupported_before = ReadSinkStat(sink, "pools_unsupported");
     ApplyRuntime(runtime, recorder, s);
     std::string error;
     const std::string summary = recorder.ApplyFreshSaveState(
@@ -691,6 +736,22 @@ Result LoadFresh(Core::System& system, const Snapshot& s, u32 version, const Loa
     if (!error.empty()) {
         LOG_ERROR(Core, "Save state: NVNH {}", error);
         return Result::Corrupt;
+    }
+    std::string wait_reason;
+    if (!recorder.WaitIdleForSaveState(FreshDrainTimeout, wait_reason)) {
+        LOG_ERROR(Core,
+                  "Save state: NVNH fresh-boot load: the NVN replay did not finish restoring "
+                  "resources within {} s: {}",
+                  FreshDrainTimeout.count(), wait_reason);
+        return Result::Unsupported;
+    }
+    const u64 pools_unsupported_after = ReadSinkStat(sink, "pools_unsupported");
+    if (pools_unsupported_after > pools_unsupported_before) {
+        LOG_ERROR(Core,
+                  "Save state: NVNH fresh-boot load: {} Vulkan memory pools failed to allocate "
+                  "backing storage",
+                  pools_unsupported_after - pools_unsupported_before);
+        return Result::Unsupported;
     }
     return Result::Success;
 }

@@ -973,7 +973,11 @@ void Context::Impl::Dispatch(Command& command) {
             impl.NoteTextureHoldersNow(c.report);
         }
         void operator()(CmdRestoreCompletedSync& c) const {
-            impl.syncs[c.serial] = SyncPoint{VK_NULL_HANDLE, 0, ~u32{0}};
+            if (c.clear) {
+                impl.syncs.erase(c.serial);
+            } else {
+                impl.syncs[c.serial] = SyncPoint{VK_NULL_HANDLE, 0, ~u32{0}};
+            }
         }
     };
     const auto begin = std::chrono::steady_clock::now();
@@ -1875,6 +1879,10 @@ bool Context::WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string
         }
         if (queued == 0 && flights == 0 && backing == 0 && backing_active == 0 &&
             dispatched >= enqueued) {
+            if (impl->device_lost.load(std::memory_order_acquire)) {
+                reason = "the Vulkan device was lost";
+                return false;
+            }
             return true;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -2215,8 +2223,16 @@ void Context::NoteTextureHolders(VC::TextureHolderReport&& report) {
     impl->Enqueue(CmdTextureHolders{std::move(report)}, nullptr);
 }
 
+bool Context::SupportsTextureFormat(s32 format) const {
+    return ResolveHostFormat(impl->device, format).has_value();
+}
+
 void Context::RestoreCompletedSync(u64 serial) {
-    impl->Enqueue(CmdRestoreCompletedSync{serial}, nullptr);
+    impl->Enqueue(CmdRestoreCompletedSync{serial, false}, nullptr);
+}
+
+void Context::ClearSync(u64 serial) {
+    impl->Enqueue(CmdRestoreCompletedSync{serial, true}, nullptr);
 }
 
 std::string Context::DescribeMemory() const {

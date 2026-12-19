@@ -216,10 +216,22 @@ void SinkGate::NoteTextureHolders(TextureHolderReport&& report) {
     }
 }
 
+bool SinkGate::SupportsTextureFormat(s32 format) const {
+    std::shared_lock lock{mutex};
+    return target == nullptr || target->SupportsTextureFormat(format);
+}
+
 void SinkGate::RestoreCompletedSync(u64 serial) {
     std::shared_lock lock{mutex};
     if (target != nullptr) {
         target->RestoreCompletedSync(serial);
+    }
+}
+
+void SinkGate::ClearSync(u64 serial) {
+    std::shared_lock lock{mutex};
+    if (target != nullptr) {
+        target->ClearSync(serial);
     }
 }
 
